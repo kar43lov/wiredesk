@@ -71,13 +71,10 @@ pub enum IpcConnect {
 ///
 /// `TransportUnavailable` is a distinct terminal variant (not folded
 /// into `Error`) so the term side can map it to exit 125 (transport
-/// class) instead of exit 1 (host error). It's emitted immediately,
-/// before the run even starts, when the GUI's serial link is mid-reconnect
-/// (`link_up == false`): there's no point queuing a `wd --exec` against a
-/// dead wire. Adding a new variant (not overloading `Error`'s semantics)
-/// follows the hand-rolled-protocol extension rule. GUI and `wd` ship
-/// from the same workspace via lock-step rebuilds, so there's no
-/// version-mismatch window where one end lacks this variant.
+/// class) instead of exit 1 (host error). This can be a refusal before
+/// submission (e.g. the GUI is reconnecting) or an unreliable result
+/// after a discarded frame. Output may have streamed before this reply.
+/// Callers must not infer that the command is safe to repeat.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum IpcResponse {
     Stdout(Vec<u8>),

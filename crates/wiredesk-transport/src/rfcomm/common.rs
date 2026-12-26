@@ -10,6 +10,7 @@ use wiredesk_core::error::{Result, WireDeskError};
 use wiredesk_protocol::packet::Packet;
 
 use crate::framing::FrameReader;
+use crate::transport::PARTIAL_FRAME_TIMEOUT;
 
 /// How long a single `recv` blocks before reporting `"recv timeout"`. The
 /// session loops on both sides treat that error as "nothing arrived, carry
@@ -97,7 +98,7 @@ impl RecvState {
             );
             self.reader.abandon_partial();
             self.partial_timeouts = 0;
-            return WireDeskError::Transport("recv timeout (partial frame abandoned)".into());
+            return WireDeskError::Transport(PARTIAL_FRAME_TIMEOUT.into());
         }
         WireDeskError::Transport("recv timeout".into())
     }
@@ -198,9 +199,13 @@ mod tests {
         assert_eq!(st.on_timeout().to_string(), "transport: recv timeout");
         st.reader.feed(&[0x00, 0x11]);
         for _ in 0..MAX_PARTIAL_TIMEOUTS {
-            assert!(!st.on_timeout().to_string().contains("abandoned"));
+            let err = st.on_timeout();
+            assert!(!err.to_string().contains("abandoned"));
+            assert!(!crate::transport::discarded_frame(&err));
         }
-        assert!(st.on_timeout().to_string().contains("abandoned"));
+        let err = st.on_timeout();
+        assert!(err.to_string().contains("abandoned"));
+        assert!(crate::transport::discarded_frame(&err));
         assert_eq!(st.reader.partial_len(), 0);
     }
 

@@ -40,7 +40,7 @@ use super::fragment::{max_chunk_payload, split_packet, Reassembler, DEFAULT_ATT_
 use super::runtime::EmbeddedRuntime;
 use super::uuids;
 use super::BluetoothFactoryConfig;
-use crate::transport::Transport;
+use crate::transport::{Transport, BLE_REASSEMBLY};
 
 /// How long to wait for an entire chunk-batch send before giving up.
 /// One BLE connection event is ~30 ms, ATT-ack RTT typically <100 ms,
@@ -358,7 +358,7 @@ async fn notification_pump(
             Ok(None) => continue,
             Err(e) => {
                 let _ = out.send(Err(WireDeskError::Transport(format!(
-                    "BLE reassembly: {e}"
+                    "{BLE_REASSEMBLY}{e}"
                 ))));
                 continue;
             }

@@ -177,8 +177,9 @@ mod tests {
         r.feed(&vec![0x01; MAX_FRAME_SIZE + 10]);
         r.feed(&[0x00]);
         r.feed(&encode_frame(&pkt(3)).unwrap());
-        let err = r.next_packet().unwrap_err().to_string();
-        assert!(err.contains("frame too large"), "{err}");
+        let err = r.next_packet().unwrap_err();
+        assert!(crate::transport::discarded_frame(&err));
+        assert!(err.to_string().contains("frame too large"), "{err}");
         assert_eq!(r.next_packet().unwrap().unwrap().seq, 3);
     }
 

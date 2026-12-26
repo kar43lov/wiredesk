@@ -5,7 +5,7 @@ use wiredesk_core::error::{Result, WireDeskError};
 use wiredesk_protocol::cobs;
 use wiredesk_protocol::packet::Packet;
 
-use crate::transport::Transport;
+use crate::transport::{Transport, PARTIAL_FRAME_TIMEOUT};
 
 pub struct SerialTransport {
     port: Box<dyn serialport::SerialPort>,
@@ -125,9 +125,7 @@ fn read_frame<R: Read + ?Sized>(
                 );
                 read_buf.clear();
                 *partial_timeouts = 0;
-                return Err(WireDeskError::Transport(
-                    "recv timeout (partial frame abandoned)".into(),
-                ));
+                return Err(WireDeskError::Transport(PARTIAL_FRAME_TIMEOUT.into()));
             }
             continue;
         };
@@ -372,6 +370,7 @@ mod tests {
         let mut src = CountingReader::erroring_after(Vec::new(), 1, ErrorKind::TimedOut);
         let mut inbox = ByteSource::default();
         let err = read_one(&mut src, &mut inbox).expect_err("must not block");
+        assert!(!crate::transport::discarded_frame(&err));
         assert!(err.to_string().contains("recv timeout"), "err: {err}");
     }
 
@@ -398,6 +397,7 @@ mod tests {
         let mut timeouts = MAX_PARTIAL_TIMEOUTS; // one short of the limit
         let err =
             read_frame(&mut src, &mut inbox, &mut read_buf, &mut timeouts).expect_err("abandon");
+        assert!(crate::transport::discarded_frame(&err));
         assert!(
             err.to_string().contains("partial frame abandoned"),
             "err: {err}"
@@ -423,6 +423,7 @@ mod tests {
                 let mut recv = || read_frame(&mut src, &mut inbox, &mut buf, &mut timeouts);
                 for _ in 0..bad_count {
                     let err = recv().expect_err("truncated COBS block");
+                    assert!(crate::transport::discarded_frame(&err));
                     assert!(
                         matches!(err, WireDeskError::Protocol(ref s) if s.starts_with("COBS decode"))
                     );

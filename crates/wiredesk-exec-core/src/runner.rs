@@ -100,6 +100,8 @@ fn push_bounded_tail(buf: &mut String, text: &str, cap: usize) {
 /// `format_timeout_diagnostic` prints) so the caller can pass it through
 /// `format_timeout_diagnostic`. In compress mode a partial buffer
 /// at timeout is **not** decoded (it would be a fragment, not data).
+/// A discarded frame takes precedence over the status and timeout.
+/// The runner drains to the end or deadline without emitting more output.
 /// Other `ExecError` variants surface transport-layer failures
 /// verbatim; `ExecError::CompressionFailed` covers decode errors
 /// once the sentinel arrives.
@@ -215,9 +217,31 @@ where
     let mut compress_buf = String::new();
     let started = Instant::now();
     let max_wait = Duration::from_secs(timeout_secs);
+    let mut frame_lost = false;
 
     while started.elapsed() < max_wait {
-        match transport.recv_event(RECV_TICK)? {
+        let event = match transport.recv_event(RECV_TICK) {
+            Ok(event) => event,
+            Err(_) if frame_lost => return Err(ExecError::FrameLost),
+            Err(e) => return Err(e),
+        };
+        match event {
+            ExecEvent::FrameLost => {
+                if state == OneShotState::AwaitingRemotePrompt {
+                    // We cannot identify a safe prompt to send the command to.
+                    return Err(ExecError::FrameLost);
+                }
+                // The command may already be changing data. Let it finish;
+                // do not retry or close its shell on the first bad packet.
+                // Keep parsing READY/DONE but never splice two fragments
+                // across the gap, emit more bytes, or decode a broken gzip.
+                frame_lost = true;
+                pending.clear();
+                scanned = 0;
+                utf8 = Utf8Stream::new();
+                compress_buf.clear();
+                continue;
+            }
             ExecEvent::ShellOutput(data) => {
                 log::trace!("[exec] recv ShellOutput {} bytes", data.len());
                 let text = utf8.push(&data);
@@ -232,6 +256,9 @@ where
                 continue;
             }
             ExecEvent::ShellExit(code) => {
+                if frame_lost {
+                    return Err(ExecError::FrameLost);
+                }
                 log::debug!("[exec] recv ShellExit code={code} — host shell died");
                 if target_kind == ShellKind::PowerShell && phase == Phase::Streaming {
                     // Explicit exit skips DONE. A finally block can still
@@ -324,6 +351,9 @@ where
                     let echo = may_have_marker && is_echo_line(line);
                     if phase == Phase::Streaming && may_have_marker && !echo {
                         if let Some(code) = parse_sentinel_with_prefix(line, &prefix) {
+                            if frame_lost {
+                                return Err(ExecError::FrameLost);
+                            }
                             if let Some(pos) = line.rfind(&prefix) {
                                 if pos > 0 {
                                     let pre = line[..pos].trim_end_matches('\r');
@@ -362,6 +392,9 @@ where
                     if may_have_marker && line.trim() == ready_echo {
                         phase = Phase::Streaming;
                         // Drop the READY line itself in every phase.
+                    } else if frame_lost {
+                        // Only the markers above are still useful.
+                        continue;
                     } else if phase == Phase::Mute {
                         // Still waiting for READY, and everything ahead of
                         // it here is known noise: MOTD, the remote's echo
@@ -430,6 +463,12 @@ where
         }
     }
 
+    // DONE itself may have been lost. Do not expose a timeout tail or
+    // suggest that a command with an unknown outcome is safe to repeat.
+    if frame_lost {
+        return Err(ExecError::FrameLost);
+    }
+
     // Out of time. Anything the decoder is still holding belongs in the log
     // the error carries — half a character is a better clue than silence.
     let tail = utf8.finish();
@@ -448,21 +487,27 @@ mod tests {
     /// match; this reads the uuid back out of the wrapper the runner just
     /// sent and builds the reply from it. `chunks` decides how the reply is
     /// cut on the wire — which is the whole point for the UTF-8 test.
-    /// uuid -> the wire chunks the host answers with.
-    type ReplyFn = Box<dyn Fn(&str) -> Vec<Vec<u8>>>;
+    /// uuid -> the events the host answers with.
+    type ReplyFn = Box<dyn Fn(&str) -> Vec<ExecEvent>>;
 
     struct ScriptedHost {
         queued: std::collections::VecDeque<ExecEvent>,
         reply: ReplyFn,
         exit_code: Option<i32>,
+        on_empty: Option<ExecError>,
     }
 
     impl ScriptedHost {
         fn new(reply: impl Fn(&str) -> Vec<Vec<u8>> + 'static) -> Self {
+            Self::events(move |id| reply(id).into_iter().map(ExecEvent::ShellOutput).collect())
+        }
+
+        fn events(reply: impl Fn(&str) -> Vec<ExecEvent> + 'static) -> Self {
             Self {
                 queued: std::collections::VecDeque::new(),
                 reply: Box::new(reply),
                 exit_code: None,
+                on_empty: None,
             }
         }
 
@@ -485,18 +530,136 @@ mod tests {
         fn send_input(&mut self, data: &[u8]) -> Result<(), ExecError> {
             let payload = String::from_utf8_lossy(data);
             let uuid = uuid_of(&payload);
-            for chunk in (self.reply)(&uuid) {
-                self.queued.push_back(ExecEvent::ShellOutput(chunk));
-            }
+            self.queued.extend((self.reply)(&uuid));
             if let Some(code) = self.exit_code {
                 self.queued.push_back(ExecEvent::ShellExit(code));
             }
             Ok(())
         }
 
-        fn recv_event(&mut self, _timeout: Duration) -> Result<ExecEvent, ExecError> {
-            Ok(self.queued.pop_front().unwrap_or(ExecEvent::Idle))
+        fn recv_event(&mut self, timeout: Duration) -> Result<ExecEvent, ExecError> {
+            if let Some(event) = self.queued.pop_front() {
+                return Ok(event);
+            }
+            if let Some(error) = self.on_empty.take() {
+                return Err(error);
+            }
+            std::thread::sleep(timeout);
+            Ok(ExecEvent::Idle)
         }
+    }
+
+    #[test]
+    fn lost_frame_drains_to_a_whole_sentinel_without_joining_fragments() {
+        use ExecEvent::*;
+        let mut host = ScriptedHost::events(|id| {
+            vec![
+                ShellOutput(format!("__WD_READY_{id}__\r\nprefix\r\n").into_bytes()),
+                ShellOutput(b"unfinished \xf0\x9f".to_vec()),
+                FrameLost,
+                ShellClosed,
+                ShellOutput(b"\x91\x8b\n__WD_D".to_vec()),
+                FrameLost,
+                ShellOutput(format!("ONE_{id}__0\n").into_bytes()),
+                ShellOutput(format!("more\n__WD_DONE_{id}__0\n").into_bytes()),
+                ShellExit(23),
+            ]
+        });
+        let mut seen = Vec::new();
+        let result = run_oneshot(&mut host, "sample", None, 2, false, |b| {
+            seen.extend_from_slice(b)
+        });
+        assert!(matches!(result, Err(ExecError::FrameLost)));
+        assert_eq!(seen, b"prefix\n");
+        assert_eq!(host.queued, [ShellExit(23)]);
+    }
+
+    #[test]
+    fn lost_frame_before_ready_ignores_echo_and_waits_for_done() {
+        use ExecEvent::*;
+        let mut host = ScriptedHost::events(|id| {
+            vec![
+                FrameLost,
+                ShellOutput(format!("noise\n__WD_DONE_{id}__0\n").into_bytes()),
+                ShellOutput(format!("__WD_READY_{id}__\n").into_bytes()),
+                ShellOutput(format!("__WD_DONE_{id}__23\n").into_bytes()),
+                Idle,
+            ]
+        });
+        assert!(matches!(
+            run_oneshot(&mut host, "sample", None, 2, false, |_| panic!()),
+            Err(ExecError::FrameLost)
+        ));
+        assert_eq!(host.queued, [Idle]);
+    }
+
+    #[test]
+    fn lost_frame_overrides_exit_and_compressed_decode_errors() {
+        use ExecEvent::*;
+        for exit in [Some(0), Some(23), None] {
+            let mut host = ScriptedHost::events(move |id| {
+                vec![
+                    ShellOutput(format!("__WD_READY_{id}__\nH4sIAAAA\n").into_bytes()),
+                    FrameLost,
+                    ShellOutput(b"AAAA\n".to_vec()),
+                    match exit {
+                        Some(code) => ShellExit(code),
+                        None => ShellOutput(format!("__WD_DONE_{id}__0\n").into_bytes()),
+                    },
+                ]
+            });
+            assert!(matches!(
+                run_oneshot(&mut host, "sample", None, 2, true, |_| panic!()),
+                Err(ExecError::FrameLost)
+            ));
+            assert!(host.queued.is_empty());
+        }
+    }
+
+    #[test]
+    fn lost_frame_overrides_disconnect_and_missing_done_timeout() {
+        for end in [
+            Some(ExecError::Closed),
+            Some(ExecError::Transport("offline".into())),
+            None,
+        ] {
+            let mut host = ScriptedHost::events(|_| vec![ExecEvent::FrameLost, ExecEvent::Idle]);
+            host.on_empty = end;
+            assert!(matches!(
+                run_oneshot(&mut host, "sample", None, 1, false, |_| panic!()),
+                Err(ExecError::FrameLost)
+            ));
+            assert!(host.queued.is_empty() && host.on_empty.is_none());
+        }
+    }
+
+    #[test]
+    fn lost_frame_before_ssh_prompt_does_not_send_the_payload() {
+        let mut host =
+            MockExecTransport::new([ExecEvent::FrameLost, ExecEvent::ShellOutput(b"$ ".to_vec())]);
+        assert!(matches!(
+            run_oneshot(&mut host, "sample", Some("test"), 2, false, |_| panic!()),
+            Err(ExecError::FrameLost)
+        ));
+        assert_eq!(host.outbox, [b"ssh -tt test\n"]);
+        assert_eq!(host.events.len(), 1);
+    }
+
+    #[test]
+    fn lost_frame_after_done_cannot_change_a_completed_command() {
+        let mut host = ScriptedHost::events(|id| {
+            vec![
+                ExecEvent::ShellOutput(
+                    format!("__WD_READY_{id}__\n__WD_DONE_{id}__7\n").into_bytes(),
+                ),
+                ExecEvent::FrameLost,
+            ]
+        });
+        assert_eq!(
+            run_oneshot(&mut host, "sample", None, 2, false, |_| panic!()).unwrap(),
+            7
+        );
+        assert_eq!(host.queued, [ExecEvent::FrameLost]);
     }
 
     /// Output with no newline in it for a long stretch, with the sentinel

@@ -509,9 +509,8 @@ fn handle_connection(
     // remote bash, ssh tunnel closes, host PS stays alive, sentinel
     // never arrives → runner waits to its full timeout), acquiring
     // the mutex would block here for up to 90 s. Without this early
-    // keepalive, term's 2 s read-timeout-on-first-frame fires, term
-    // falls back to direct serial, which then errors with "port busy"
-    // because the GUI is still holding it. With keepalive emitted
+    // keepalive, term's 2 s first-frame timeout fires and it reports
+    // an uncertain outcome to the caller. With keepalive emitted
     // first, term knows the handler is alive and queued, and just
     // waits — user can Ctrl+C if it's too long.
     if let Err(e) = write_response(&mut stream, &IpcResponse::Stdout(Vec::new())) {
@@ -671,6 +670,10 @@ fn final_response(result: Result<i32, ExecError>, timeout_secs: u64) -> IpcRespo
             log::info!("IPC handler: exit code {code}");
             IpcResponse::Exit(code)
         }
+        Err(ExecError::FrameLost) => {
+            log::warn!("IPC handler: frame lost during exec");
+            IpcResponse::TransportUnavailable(ExecError::FrameLost.to_string())
+        }
         Err(ExecError::Timeout(_buf)) => {
             log::warn!(
                 "IPC handler: timeout after {}s (no sentinel from host)",
@@ -723,9 +726,9 @@ fn drain_after_run(transport: &mut IpcExecTransport, sentinel_seen: bool) {
     // This is pure latency for anything scripted, so it is worth keeping
     // short: a successful run used to pay the whole 2 s and the next command
     // queued behind it (`queued 2.0s behind another wd --exec` in the client
-    // log). Since 2026-09-11 the host answers `ShellClose` with a
-    // `ShellExit`, so the usual outcome is one round trip and the idle
-    // budget below is only the fallback for a host that predates that.
+    // log). The current host acknowledges `ShellClose` with `ShellClosed`,
+    // so the usual outcome is one round trip. The idle budget below is
+    // a fallback in case the acknowledgement doesn't arrive.
     let post_run_idle = post_run_idle(sentinel_seen);
     const SHELL_KILL_GRACE_MAX: Duration = Duration::from_secs(30);
     let drain_started = std::time::Instant::now();
@@ -1142,7 +1145,7 @@ fn handle_interactive_connection(
                 }
                 break;
             }
-            Ok(ExecEvent::Idle) => {}
+            Ok(ExecEvent::Idle | ExecEvent::FrameLost) => {}
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
@@ -1439,6 +1442,92 @@ mod tests {
 
     /// stage events directly into the exec slot and let the handler's
     /// runner consume them.
+    #[test]
+    fn lost_frame_cannot_turn_into_success_or_affect_the_next_request() {
+        use wiredesk_core::error::WireDeskError;
+        use wiredesk_exec_core::ipc::read_response;
+
+        let slots = ShellSlots::new();
+        let owner = new_shared_owner();
+        let gate = Arc::new(Mutex::new(()));
+        let wait = Duration::from_secs(5);
+        for damaged in [true, false] {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            client.set_read_timeout(Some(wait)).unwrap();
+            let (tx, rx) = mpsc::channel();
+            let handler = {
+                let slots = slots.clone();
+                let owner = owner.clone();
+                let gate = gate.clone();
+                thread::spawn(move || {
+                    handle_connection(
+                        server,
+                        IpcRequest {
+                            cmd: "echo sample".into(),
+                            ssh: None,
+                            timeout_secs: 3,
+                            compress: false,
+                        },
+                        tx,
+                        slots,
+                        owner,
+                        gate,
+                        dual_host_info(),
+                        Arc::new(AtomicBool::new(true)),
+                    );
+                })
+            };
+            let next = || rx.recv_timeout(wait).unwrap().message;
+            assert!(matches!(next(), Message::ShellOpen { .. }));
+            let Message::ShellInput { data } = next() else {
+                panic!("expected the payload")
+            };
+            let payload = String::from_utf8(data).unwrap();
+            let (_, rest) = payload.split_once("__WD_READY_").unwrap();
+            let id = rest.split_once("__").unwrap().0;
+            let output = |s: String| {
+                Ok(Packet::new(
+                    Message::ShellOutput {
+                        data: s.into_bytes(),
+                    },
+                    0,
+                ))
+            };
+            let mut input = vec![output(format!("__WD_READY_{id}__\r\nprefix\r\npar"))];
+            if damaged {
+                input.push(Err(WireDeskError::Protocol(
+                    "COBS decode: truncated data".into(),
+                )));
+            }
+            input.push(output(format!("tial\r\n__WD_DONE_{id}__0\r\n")));
+            crate::link::tests::read_script(&slots, input);
+
+            let mut stdout = Vec::new();
+            let terminal = loop {
+                match read_response(&mut client).unwrap() {
+                    IpcResponse::Stdout(bytes) => stdout.extend(bytes),
+                    other => break other,
+                }
+            };
+            // No second ShellInput, even when the response cannot be trusted.
+            assert!(matches!(next(), Message::ShellClose));
+            stage_event(&slots.exec, ExecEvent::ShellClosed);
+            handler.join().unwrap();
+            assert!(rx.try_recv().is_err());
+            assert!(!slots.any_installed());
+            if damaged {
+                assert!(
+                    matches!(terminal, IpcResponse::TransportUnavailable(_)),
+                    "{terminal:?}"
+                );
+                assert_eq!(stdout, b"prefix\n");
+            } else {
+                assert!(matches!(terminal, IpcResponse::Exit(0)));
+                assert_eq!(stdout, b"prefix\npartial\n");
+            }
+        }
+    }
+
     #[test]
     fn handler_round_trip_via_unix_socket() {
         use tempfile::TempDir;
@@ -1854,6 +1943,9 @@ mod tests {
 
         // Staged host ShellOutput / ShellExit reach the socket.
         wait_slot_installed(&slots.exec);
+        // The legacy console owns the exec slot. It must ignore loss
+        // notifications and keep relaying the next valid packet.
+        slots.report_frame_loss();
         stage_event(&slots.exec, ExecEvent::ShellOutput(b"hi\n".to_vec()));
         match read_packet_frame(&mut client).expect("ShellOutput").message {
             Message::ShellOutput { data } => assert_eq!(data, b"hi\n"),

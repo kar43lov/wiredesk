@@ -45,7 +45,7 @@ use super::fragment::{max_chunk_payload, split_packet, Reassembler, DEFAULT_ATT_
 use super::runtime::EmbeddedRuntime;
 use super::uuids;
 use super::BluetoothFactoryConfig;
-use crate::transport::Transport;
+use crate::transport::{Transport, BLE_REASSEMBLY};
 
 /// Bumped 5 s → 30 s after live test caught a single congested
 /// notification draining slowly under bidirectional load and tripping
@@ -314,7 +314,7 @@ fn build_service(
                     Ok(None) => return Ok(()),
                     Err(e) => {
                         let _ = tx.send(Err(WireDeskError::Transport(format!(
-                            "BLE reassembly: {e}"
+                            "{BLE_REASSEMBLY}{e}"
                         ))));
                         return Ok(());
                     }

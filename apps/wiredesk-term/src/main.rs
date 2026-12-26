@@ -167,14 +167,18 @@ fn run(args: &Args, port_source: ValueSource, baud_source: ValueSource) -> Resul
 
     // Mac-only: try the GUI's IPC socket first for `--exec` mode so
     // we can run in parallel with an active WireDesk.app instead of
-    // contending for the serial port. If the socket isn't there
-    // (GUI not running) or the handler is hung, fall through to the
-    // legacy direct-open serial path below — backward-compatible.
+    // contending for the serial port. Direct serial is safe only while
+    // no part of the command has been submitted to the GUI.
     #[cfg(target_os = "macos")]
     if args.exec {
         let cmd = args.command.as_deref().expect("validated above");
-        if let Some(code) = try_socket_first(cmd, args.ssh.as_deref(), args.timeout, args.compress)?
-        {
+        if let Some(code) = try_socket_first(
+            &default_socket_path(),
+            cmd,
+            args.ssh.as_deref(),
+            args.timeout,
+            args.compress,
+        ) {
             return Ok(code);
         }
         // Else: fall through to direct serial.
@@ -182,9 +186,8 @@ fn run(args: &Args, port_source: ValueSource, baud_source: ValueSource) -> Resul
 
     // Mac-only: interactive `wd` tries the GUI IPC socket first too, so a
     // streaming PTY can run in parallel with a live WireDesk.app (even during
-    // active capture) instead of contending for the serial port. Mirrors the
-    // `--exec` fallback shape: `Ok(None)` (no socket / GUI closed) falls
-    // through to the direct-serial path below — backward-compatible. On the
+    // active capture) instead of contending for the serial port. With no GUI it falls through to
+    // the direct-serial path below. On the
     // IPC path the GUI relay originates the single `ShellOpenPty`, so this
     // returns before the shared `ShellOpenPty` send below ever runs.
     #[cfg(target_os = "macos")]
@@ -342,100 +345,63 @@ fn format_hotkey_cheatsheet() -> String {
     s
 }
 
-/// Try the GUI's IPC socket. Returns `Ok(Some(code))` on success
-/// (caller exits with that code), `Ok(None)` when the socket isn't
-/// there or the handler is unresponsive (caller falls back to direct
-/// serial — backward-compatible). Mac-only.
+/// Before submitting any bytes the caller can still choose direct serial.
+/// Once an IPC write starts, the GUI may execute the command even if we
+/// never see its first reply. Never resubmit it on another transport.
 #[cfg(target_os = "macos")]
 fn try_socket_first(
+    path: &Path,
     cmd: &str,
     ssh: Option<&str>,
     timeout_secs: u64,
     compress: bool,
-) -> Result<Option<i32>> {
-    use std::io::{self, Write};
-    use std::os::unix::net::UnixStream;
-
-    let socket_path = default_socket_path();
-
-    // Connect: kernel returns ENOENT/ECONNREFUSED instantly for a
-    // missing/refused socket, so no need for a connect timeout — we
-    // just translate any IO error into "fall back".
-    let mut stream = match UnixStream::connect(&socket_path) {
-        Ok(s) => s,
-        Err(_) => return Ok(None),
-    };
-
-    // Read-timeout for the *first* response: if the GUI bound the
-    // socket but the handler is hung (single_inflight stuck on a prior
-    // crashed run, accept-queue blocked), we'd otherwise wait the
-    // command's full --timeout. 2 s gives a clean fallback path.
-    if stream
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .is_err()
-    {
-        return Ok(None);
-    }
-
+) -> Option<i32> {
+    let stream = std::os::unix::net::UnixStream::connect(path).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
     let req = IpcRequest {
         cmd: cmd.into(),
         ssh: ssh.map(|s| s.into()),
         timeout_secs,
         compress,
     };
-    // First frame is the `IpcConnect` dispatch discriminator (lock-step cutover
-    // with the GUI acceptor + interactive path — plan Task 7 Critical #1). The
-    // exec path wraps the request as `IpcConnect::Exec`; the GUI reads a bare
-    // `IpcRequest` no longer.
-    if write_connect(&mut stream, &IpcConnect::Exec(req)).is_err() {
-        return Ok(None);
+    let (code, diagnostic) = submitted_exec(stream, req, &mut io::stdout().lock());
+    if let Some(message) = diagnostic {
+        eprintln!("{message}");
     }
+    Some(code)
+}
 
-    let first = match read_response(&mut stream) {
-        Ok(r) => r,
-        Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut => {
-            eprintln!(
-                "wd: GUI IPC unresponsive (no first frame in 2s), falling back to direct serial"
-            );
-            return Ok(None);
-        }
-        Err(e) => return Err(WireDeskError::Transport(format!("IPC read: {e}"))),
-    };
+#[cfg(target_os = "macos")]
+fn submitted_exec(
+    mut stream: std::os::unix::net::UnixStream,
+    req: IpcRequest,
+    out: &mut impl Write,
+) -> (i32, Option<String>) {
+    let terminal = exchange_exec(&mut stream, req, out).unwrap_or_else(|_| {
+        IpcResponse::TransportUnavailable(
+            "IPC reply incomplete; command may have run and was not retried".into(),
+        )
+    });
+    let _ = out.flush();
+    classify_terminal_response(&terminal).expect("only stdout is non-terminal")
+}
 
-    // First frame arrived — clear the read timeout so long-running
-    // commands (Mute phase + slow remote work) don't trip it.
-    let _ = stream.set_read_timeout(None);
-
-    let stdout = io::stdout();
-    let mut out = stdout.lock();
-
-    // Process first + subsequent responses.
-    let mut next = Some(first);
-    loop {
-        let resp = match next.take() {
-            Some(r) => r,
-            None => match read_response(&mut stream) {
-                Ok(r) => r,
-                Err(e) => return Err(WireDeskError::Transport(format!("IPC read: {e}"))),
-            },
-        };
-        match resp {
-            IpcResponse::Stdout(b) => {
-                let _ = out.write_all(&b);
-            }
-            terminal => {
-                // Stdout is the only non-terminal frame; everything else
-                // ends the run. classify_terminal_response is total over
-                // the terminal variants, so the expect never fires.
-                let (code, diag) = classify_terminal_response(&terminal)
-                    .expect("non-Stdout IpcResponse is terminal");
-                if let Some(d) = diag {
-                    eprintln!("{d}");
-                }
-                return Ok(Some(code));
-            }
-        }
+#[cfg(target_os = "macos")]
+fn exchange_exec(
+    stream: &mut std::os::unix::net::UnixStream,
+    req: IpcRequest,
+    out: &mut impl Write,
+) -> io::Result<IpcResponse> {
+    write_connect(stream, &IpcConnect::Exec(req))?;
+    let mut reply = read_response(stream)?;
+    // The GUI acknowledges before queueing. Slow commands keep their
+    // normal deadline after the first frame.
+    stream.set_read_timeout(None)?;
+    while let IpcResponse::Stdout(bytes) = reply {
+        let _ = out.write_all(&bytes);
+        reply = read_response(stream)?;
     }
+    Ok(reply)
 }
 
 /// Map a *terminal* `IpcResponse` to the exit code `wd` should return
@@ -443,10 +409,8 @@ fn try_socket_first(
 /// non-terminal `Stdout` variant (the caller streams those to stdout
 /// instead).
 ///
-/// `TransportUnavailable` maps to exit 125 (transport class — the GUI's
-/// serial link is mid-reconnect) to match the direct-open path's
-/// 125-on-transport-error convention, distinct from exit 1 for a host
-/// error. Kept pure so it's unit-testable without a live socket.
+/// `TransportUnavailable` covers an unavailable link and unreliable output
+/// (125), distinct from exit 1 for a host error.
 #[cfg(target_os = "macos")]
 fn classify_terminal_response(resp: &IpcResponse) -> Option<(i32, Option<String>)> {
     match resp {
@@ -516,10 +480,9 @@ fn try_interactive_socket_at(path: &Path, shell: &str, client_name: &str) -> Res
     // cheatsheet print exactly as on the direct-serial path.
     //
     // `Ok(None)` = the GUI accepted the connection but never sent a HelloAck
-    // within the deadline (relay wedged / stale socket). Mirror
-    // `try_socket_first`'s first-frame-timeout fallback: return `Ok(None)` so
-    // `run()` falls through to the direct-serial bridge instead of failing the
-    // whole command. A relay *refusal* ("shell busy" / "host link not ready")
+    // within the deadline. No terminal input has been sent yet, so the
+    // interactive bridge can still fall back to direct serial.
+    // A relay *refusal* ("shell busy" / "host link not ready")
     // arrives as a `Message::Error` → `Err` here, which is correct: the
     // direct-serial path would fail too (the GUI holds the port), so we surface
     // it rather than silently retrying.
@@ -590,7 +553,7 @@ impl wiredesk_exec_core::ExecTransport for SerialExecTransport {
         // timeout window — caller's `_timeout` parameter is informational.
         // We honour it implicitly: the runner re-checks its overall
         // budget on every Idle, and Idle is what we return when the
-        // serial layer reports a timeout error.
+        // serial layer reports a timeout without discarding a frame.
         match self.reader.recv() {
             Ok(p) => match p.message {
                 Message::ShellOutput { data } => {
@@ -602,6 +565,9 @@ impl wiredesk_exec_core::ExecTransport for SerialExecTransport {
                 )),
                 _ => Ok(wiredesk_exec_core::ExecEvent::Idle),
             },
+            Err(ref e) if wiredesk_transport::transport::discarded_frame(e) => {
+                Ok(wiredesk_exec_core::ExecEvent::FrameLost)
+            }
             Err(WireDeskError::Transport(ref m)) if m.contains("timeout") => {
                 Ok(wiredesk_exec_core::ExecEvent::Idle)
             }
@@ -621,6 +587,7 @@ impl wiredesk_exec_core::ExecTransport for SerialExecTransport {
 /// - `Ok(N)` where N is the command's exit code (0–255 typical).
 /// - `Ok(124)` on timeout (matches `timeout(1)` convention) — also
 ///   prints `format_timeout_diagnostic(...)` to stderr.
+/// - `Ok(125)` if a frame was lost or the compressed response was invalid.
 /// - `Err(...)` on a transport / handshake error (caller turns into exit 1).
 fn run_exec_oneshot(
     writer: Arc<Mutex<Box<dyn Transport>>>,
@@ -663,6 +630,11 @@ fn run_exec_oneshot(
 
     match result {
         Ok(code) => Ok(code),
+        Err(e @ wiredesk_exec_core::ExecError::FrameLost) => {
+            let _ = io::stdout().flush();
+            eprintln!("wd: {e}");
+            Ok(125)
+        }
         Err(wiredesk_exec_core::ExecError::Timeout(buf)) => {
             eprintln!("{}", format_timeout_diagnostic(&buf, timeout_secs));
             Ok(124)
@@ -691,10 +663,8 @@ fn run_exec_oneshot(
 /// - `Ok(Some(()))` — HelloAck received, connected.
 /// - `Ok(None)` — **no first frame within the 5 s deadline** (peer accepted
 ///   the connection but never answered). The interactive-IPC path treats this
-///   as "GUI socket present but unresponsive" and falls back to direct serial,
-///   mirroring `try_socket_first`'s first-frame-timeout fallback; the
-///   direct-serial path turns it into a hard error (there's nothing to fall
-///   back to).
+///   as "GUI socket present but unresponsive" and falls back to direct serial.
+///   On direct serial it is a hard error (there is no further fallback).
 /// - `Err(_)` — a host/relay `Message::Error` (e.g. "shell busy") or a real
 ///   transport failure. Terminal for every caller: falling back to serial
 ///   would just fail too (the GUI holds the port), so the error is surfaced.
@@ -1079,9 +1049,9 @@ mod tests {
         }
     }
 
-    /// Reader double that yields one queued packet then times out forever.
+    /// Reader double that yields one queued result then times out forever.
     struct QueuedReader {
-        queued: Option<Packet>,
+        queued: Option<Result<Packet>>,
     }
     impl Transport for QueuedReader {
         fn send(&mut self, _p: &Packet) -> Result<()> {
@@ -1089,7 +1059,7 @@ mod tests {
         }
         fn recv(&mut self) -> Result<Packet> {
             match self.queued.take() {
-                Some(p) => Ok(p),
+                Some(result) => result,
                 None => Err(WireDeskError::Transport("recv timeout".into())),
             }
         }
@@ -1113,13 +1083,13 @@ mod tests {
         let writer: Arc<Mutex<Box<dyn Transport>>> =
             Arc::new(Mutex::new(Box::new(IpcBrokenPipeWriter)));
         let mut reader: Box<dyn Transport> = Box::new(QueuedReader {
-            queued: Some(Packet::new(
+            queued: Some(Ok(Packet::new(
                 Message::Error {
                     code: 125,
                     msg: "shell busy — interactive wd session active".into(),
                 },
                 0,
-            )),
+            ))),
         });
         let err = handshake(&writer, &mut reader, "mac-term", true).unwrap_err();
         match err {
@@ -1145,7 +1115,7 @@ mod tests {
         let writer: Arc<Mutex<Box<dyn Transport>>> =
             Arc::new(Mutex::new(Box::new(SerialFailWriter)));
         let mut reader: Box<dyn Transport> = Box::new(QueuedReader {
-            queued: Some(Packet::new(
+            queued: Some(Ok(Packet::new(
                 Message::HelloAck {
                     version: 1,
                     host_name: "HOST".into(),
@@ -1153,7 +1123,7 @@ mod tests {
                     screen_h: 1440,
                 },
                 0,
-            )),
+            ))),
         });
         let err = handshake(&writer, &mut reader, "mac-term", true).unwrap_err();
         match err {
@@ -1461,6 +1431,43 @@ mod tests {
     // the host script just emits the host prompt and proceeds.
 
     #[test]
+    fn direct_distinguishes_lost_frame_from_idle_timeout() {
+        use wiredesk_exec_core::{ExecEvent, ExecTransport};
+        for error in [
+            WireDeskError::Protocol("invalid timeout field".into()),
+            WireDeskError::Transport("recv timeout (partial frame abandoned)".into()),
+            WireDeskError::Transport("BLE reassembly: invalid fragment".into()),
+        ] {
+            let mut transport = SerialExecTransport {
+                writer: Arc::new(Mutex::new(Box::new(SerialFailWriter))),
+                reader: Box::new(QueuedReader {
+                    queued: Some(Err(error)),
+                }),
+            };
+            assert_eq!(
+                transport.recv_event(Duration::ZERO).unwrap(),
+                ExecEvent::FrameLost
+            );
+            assert_eq!(
+                transport.recv_event(Duration::ZERO).unwrap(),
+                ExecEvent::Idle
+            );
+        }
+    }
+
+    #[test]
+    fn lost_frame_direct_returns_125_instead_of_trusting_shell_exit() {
+        let (writer, reader, host) = make_split_pair();
+        // A truncated COBS packet followed by a clean exit.
+        host.tx_to_client.send(vec![5, 1, 0]).unwrap();
+        host.send(Message::ShellExit { code: 0 });
+        let result = run_exec_oneshot(writer, reader, "echo sample", None, 3, false);
+        assert_eq!(result.unwrap(), 125);
+        assert!(host.recv_shell_input(Duration::from_secs(1)).is_some());
+        assert!(host.rx_from_client.try_recv().is_err());
+    }
+
+    #[test]
     fn run_oneshot_happy_path_powershell() {
         let (writer, reader, host) = make_split_pair();
         let host_thread = thread::spawn(move || {
@@ -1634,101 +1641,73 @@ mod tests {
         assert_eq!(args.timeout, 90);
     }
 
-    // --- IPC client (try_socket_first) integration tests ---
-    //
-    // These tests stand up a fake IPC server on a temp socket path and
-    // override DEFAULT_SOCKET_PATH via an env var (TODO: cleaner DI).
-    // For now, we directly exercise the same UnixStream pattern via a
-    // bypass helper: a test-only `try_socket_first_at(path, ...)` that
-    // takes the socket path explicitly. This sidesteps the macOS-only
-    // `default_socket_path()` value and lets us point at `tempdir`.
-    //
-    // Rationale: `try_socket_first` itself is ~30 lines of UnixStream
-    // glue around `read_response` / `write_request` (which already have
-    // 8 round-trip tests in exec-core::ipc::tests). The fallback path
-    // for missing socket is covered by manual inspection on a fresh
-    // Mac (no GUI running, `wd --exec ...` should fall back to direct
-    // serial — covered by AC3 live-test in Task 8).
-    //
-    // We do test one critical invariant here: the request → stream of
-    // Stdout → Exit pattern that try_socket_first walks.
+    #[cfg(target_os = "macos")]
+    fn sample_request() -> IpcRequest {
+        IpcRequest {
+            cmd: "echo sample".into(),
+            ssh: None,
+            timeout_secs: 5,
+            compress: false,
+        }
+    }
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn try_socket_first_walks_request_response_stream() {
-        use std::io::{Read, Write};
-        use std::os::unix::net::UnixListener;
-        use wiredesk_exec_core::ipc::{read_connect, write_response, IpcConnect, IpcResponse};
+    fn submitted_exec_streams_once_and_never_resubmits_after_a_lost_reply() {
+        use std::net::Shutdown;
+        use std::os::unix::net::UnixStream;
+        use wiredesk_exec_core::ipc::{read_connect, write_response};
 
-        let socket_path =
-            std::env::temp_dir().join(format!("wd-exec-test-{}.sock", uuid::Uuid::new_v4()));
-        let _ = std::fs::remove_file(&socket_path);
-
-        let listener = UnixListener::bind(&socket_path).expect("bind");
-
-        // Server: accept one connection, expect a request, send back
-        // a few Stdout chunks + Exit.
-        let server_path = socket_path.clone();
-        let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept");
-            // Acceptor now reads an `IpcConnect` dispatch frame; the exec path
-            // arrives wrapped as `IpcConnect::Exec`.
-            let req = match read_connect(&mut stream).expect("read_connect") {
-                IpcConnect::Exec(req) => req,
-                IpcConnect::Interactive(open) => panic!("expected Exec, got Interactive: {open:?}"),
-                IpcConnect::Browser => panic!("expected Exec, got Browser"),
-            };
-            assert_eq!(req.cmd, "echo hi");
-            assert_eq!(req.ssh, None);
-            assert_eq!(req.timeout_secs, 5);
-            write_response(&mut stream, &IpcResponse::Stdout(b"line-1\n".to_vec())).unwrap();
-            write_response(&mut stream, &IpcResponse::Stdout(b"line-2\n".to_vec())).unwrap();
-            write_response(&mut stream, &IpcResponse::Exit(0)).unwrap();
-            // Keep `_` to suppress unused-variable lint.
-            let _ = server_path;
-            // Implicit drop closes stream + listener.
-            let _ = stream.flush();
-        });
-
-        // Client side: instead of going through `try_socket_first` (which
-        // hardcodes default_socket_path), inline the same logic here
-        // pointed at our temp socket. This validates the wire protocol
-        // contract; the production code's fallback paths are covered
-        // by AC3 live-tests.
-        let mut stream = std::os::unix::net::UnixStream::connect(&socket_path).expect("connect");
-        stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
-        write_connect(
-            &mut stream,
-            &IpcConnect::Exec(wiredesk_exec_core::ipc::IpcRequest {
-                cmd: "echo hi".into(),
-                ssh: None,
-                timeout_secs: 5,
-                compress: false,
-            }),
-        )
-        .unwrap();
-
-        let mut collected = Vec::new();
-        let exit_code = loop {
-            match wiredesk_exec_core::ipc::read_response(&mut stream).unwrap() {
-                IpcResponse::Stdout(b) => collected.extend_from_slice(&b),
-                IpcResponse::Exit(c) => break c,
-                IpcResponse::Error(m) => panic!("error: {m}"),
-                IpcResponse::TransportUnavailable(m) => panic!("unavailable: {m}"),
+        let warning = wiredesk_exec_core::ExecError::FrameLost.to_string();
+        let incomplete = "wd: IPC reply incomplete; command may have run and was not retried";
+        for (terminal, expected) in [
+            (Some(IpcResponse::Exit(23)), (23, None)),
+            (
+                Some(IpcResponse::TransportUnavailable(warning.clone())),
+                (125, Some(format!("wd: {warning}"))),
+            ),
+            (None, (125, Some(incomplete.into()))),
+        ] {
+            let (client, mut peer) = UnixStream::pair().unwrap();
+            write_response(&mut peer, &IpcResponse::Stdout(Vec::new())).unwrap();
+            write_response(&mut peer, &IpcResponse::Stdout(b"prefix\n".to_vec())).unwrap();
+            if let Some(reply) = terminal {
+                write_response(&mut peer, &reply).unwrap();
             }
-        };
-        server.join().expect("server thread");
-        assert_eq!(exit_code, 0);
-        assert_eq!(String::from_utf8(collected).unwrap(), "line-1\nline-2\n");
+            peer.shutdown(Shutdown::Write).unwrap();
+            let mut out = Vec::new();
+            assert_eq!(submitted_exec(client, sample_request(), &mut out), expected);
+            assert_eq!(out, b"prefix\n");
+            assert!(
+                matches!(read_connect(&mut peer).unwrap(), IpcConnect::Exec(r)
+                if r.cmd == "echo sample" && r.ssh.is_none() && r.timeout_secs == 5 && !r.compress)
+            );
+            assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+        }
 
-        let _ = std::fs::remove_file(&socket_path);
+        // A silent peer received the request, but the initial ack timed out.
+        let (client, mut peer) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_millis(30)))
+            .unwrap();
+        let expected = (125, Some(incomplete.to_owned()));
+        assert_eq!(
+            submitted_exec(client, sample_request(), &mut Vec::new()),
+            expected
+        );
+        assert!(matches!(
+            read_connect(&mut peer).unwrap(),
+            IpcConnect::Exec(_)
+        ));
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
 
-        // Touch Read import to suppress unused-import warning in case
-        // the optimiser strips other paths.
-        let _: fn(&mut std::os::unix::net::UnixStream, &mut [u8]) -> std::io::Result<usize> =
-            std::os::unix::net::UnixStream::read;
+        // A write failure also can't tell us how much the GUI received.
+        let (client, peer) = UnixStream::pair().unwrap();
+        drop(peer);
+        assert_eq!(
+            submitted_exec(client, sample_request(), &mut Vec::new()),
+            expected
+        );
     }
 
     #[cfg(target_os = "macos")]
@@ -1810,7 +1789,7 @@ mod tests {
         // HelloAck — a wedged/stale relay. handshake hits its deadline and
         // returns Ok(None), so try_interactive_socket_at must fall back
         // (Ok(None)) rather than propagate an error and abort the command.
-        // Mirrors try_socket_first's first-frame-timeout fallback.
+        // Only interactive sessions can fall back after writing the handshake.
         use std::os::unix::net::UnixListener;
 
         // Short path: Unix socket paths are capped at SUN_LEN (~104 bytes on
@@ -1848,14 +1827,10 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn try_socket_first_missing_socket_returns_none() {
-        // Nonexistent path → connect fails → try_socket_first returns
-        // Ok(None) so caller falls back to direct serial.
-        // We can't call try_socket_first directly (it pins to
-        // default_socket_path), but we mirror its connect-or-fallback
-        // logic here against a guaranteed-missing path.
-        let bogus =
-            std::env::temp_dir().join(format!("wd-exec-missing-{}.sock", uuid::Uuid::new_v4()));
-        let res = std::os::unix::net::UnixStream::connect(&bogus);
-        assert!(res.is_err(), "connect to missing path must fail");
+        let bogus = Path::new("/tmp").join(format!("wd-missing-{}.sock", uuid::Uuid::new_v4()));
+        assert_eq!(
+            try_socket_first(&bogus, "echo sample", None, 5, false),
+            None
+        );
     }
 }

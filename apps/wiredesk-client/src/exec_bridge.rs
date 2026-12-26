@@ -90,6 +90,12 @@ impl ShellSlots {
     pub fn pty_installed(&self) -> bool {
         self.pty.lock().map(|g| g.is_some()).unwrap_or(false)
     }
+
+    /// A frame with an unknown opcode makes an exec result uncertain.
+    /// Do not use the legacy opcode fallback: the console stays open.
+    pub fn report_frame_loss(&self) {
+        let _ = deliver(&self.exec, ExecEvent::FrameLost);
+    }
 }
 
 impl Default for ShellSlots {
