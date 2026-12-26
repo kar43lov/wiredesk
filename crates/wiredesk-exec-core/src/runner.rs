@@ -377,14 +377,12 @@ where
                         // this path produces; anything else falls through
                         // and is emitted, because it may be the command's
                         // own stderr arriving early.
-                    } else if (is_powershell_prompt(line) || is_remote_prompt(line)) && !echo {
-                        // Already Streaming (PS path) and we hit a
-                        // stale prompt: swallow it. Matches pre-rewrite
-                        // `clean_stdout` which used `rposition` on the
-                        // last prompt to set the lower bound. Doesn't
-                        // affect SSH path because there phase is Mute
-                        // until READY; any prompt arriving in Streaming
-                        // would be unusual but harmless to drop.
+                    } else if target_kind == ShellKind::Bash
+                        && (is_powershell_prompt(line) || is_remote_prompt(line))
+                    {
+                        // Keep prompt filtering for the interactive SSH hop.
+                        // In the PowerShell pipe, complete lines after READY
+                        // are output, even when they end in '$' or '#'.
                     } else if !echo {
                         if compress {
                             // Even an entirely alphanumeric banner before
@@ -1269,11 +1267,32 @@ mod tests {
         }
     }
 
-    // Exercise the generated wrapper on Windows PowerShell, including the
-    // case where exit unwinds the pipeline before it can print DONE.
-    #[cfg(windows)]
     #[test]
-    fn powershell_exit_runs_through_the_real_compression_wrapper() {
+    fn powershell_preserves_prompt_like_output_between_markers() {
+        let text = "cost: 5$  \n#\nnext ➜\nPS C:\\>\n>> output\n";
+        for width in [1, 7, 4096] {
+            let mut host = ScriptedHost::new(move |uuid| {
+                let crlf = text.replace('\n', "\r\n");
+                format!(
+                    "PS C:\\>\r\n>> input\r\n__WD_READY_{uuid}__\r\n{crlf}__WD_DONE_{uuid}__0\r\n"
+                )
+                .as_bytes()
+                .chunks(width)
+                .map(<[u8]>::to_vec)
+                .collect()
+            });
+            let mut got = Vec::new();
+            let status =
+                run_oneshot(&mut host, "x", None, 2, false, |c| got.extend_from_slice(c)).unwrap();
+            assert_eq!(status, 0);
+            assert_eq!(got, text.as_bytes(), "chunk size {width}");
+        }
+    }
+
+    // Small fixtures only: both the command echo and its output must fit
+    // the pipes while this test waits for the child's exit.
+    #[cfg(windows)]
+    fn assert_powershell(command: &str, compress: bool, text: &str, status: i32) {
         use std::{
             collections::VecDeque,
             io::Write,
@@ -1327,6 +1346,60 @@ mod tests {
             }
         }
 
+        let mut chunks = Vec::new();
+        let rc = run_oneshot(
+            &mut PowerShell::default(),
+            command,
+            None,
+            5,
+            compress,
+            |c| {
+                chunks.push(c.to_vec());
+            },
+        )
+        .unwrap();
+        assert_eq!(rc, status, "{command}");
+        if compress {
+            assert_eq!(chunks.len(), usize::from(!text.is_empty()), "{command}");
+        }
+        assert_eq!(chunks.concat(), text.as_bytes(), "{command}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn powershell_return_finishes_without_exiting_the_shell() {
+        for (command, text, status) in [
+            ("return", "", 0),
+            ("'first'; return 'last'; 'never'", "first\nlast\n", 0),
+            ("cmd.exe /d /c exit 17; return 'ok'", "ok\n", 17),
+            ("$LASTEXITCODE=13; return 'ok'", "ok\n", 13),
+            ("'first'\nif ($true) {return 8}\n'never'", "first\n8\n", 0),
+            ("'first'; exit 23", "first\n", 23),
+            ("'first'; exit 0", "first\n", 0),
+            ("'first'; throw 'test error'", "first\n", 1),
+        ] {
+            assert_powershell(command, false, text, status);
+        }
+        // The compressed pipeline runs in a child scope, as before.
+        assert_powershell("$LASTEXITCODE=13; return 'ok'", true, "ok\n", 0);
+        assert_powershell("cmd.exe /d /c exit 17; return 'ok'", true, "ok\n", 17);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn powershell_closes_the_wrapper_after_a_trailing_comment() {
+        for compress in [false, true] {
+            assert_powershell("Write-Output foo", compress, "foo\n", 0);
+            assert_powershell("Write-Output foo # note", compress, "foo\n", 0);
+            assert_powershell("return 'C#' # note", compress, "C#\n", 0);
+            assert_powershell("'first'\n'last' # note", compress, "first\nlast\n", 0);
+            assert_powershell("'C#'; '5$'", compress, "C#\n5$\n", 0);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn powershell_exit_runs_through_the_real_compression_wrapper() {
         for (command, text, status) in [
             (
                 "'first'; ''; [char]::ConvertFromUtf32(0x1f9ed); exit 23",
@@ -1344,14 +1417,7 @@ mod tests {
             ("'a' + [Environment]::NewLine + 'b'; ''", "a\nb\n\n", 0),
             ("$null = 'empty'", "", 0),
         ] {
-            let mut chunks = Vec::new();
-            let rc = run_oneshot(&mut PowerShell::default(), command, None, 5, true, |c| {
-                chunks.push(c.to_vec());
-            })
-            .unwrap();
-            assert_eq!(rc, status, "{command}");
-            assert_eq!(chunks.len(), usize::from(!text.is_empty()), "{command}");
-            assert_eq!(chunks.concat(), text.as_bytes(), "{command}");
+            assert_powershell(command, true, text, status);
         }
     }
 
