@@ -105,16 +105,16 @@ pub(crate) const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024; // 20 MB encoded
 /// write erases the image hash → next poll sees image as "new" → resends.
 /// Bug captured in `2026-05-03 09:24` log session.
 ///
-/// Text slot holds a small ring buffer (`TEXT_HISTORY`) of recent hashes,
-/// not just the latest. Whispr Flow / TextExpander-style apps "save→
-/// write→paste→restore" the clipboard around their inject — that
-/// produces the alternating sequence `prev→new→prev→new` and a
-/// single-hash slot would re-send `prev` on every restore. The history
-/// ring lets us skip both `new` AND `prev` since both were just seen.
+/// Remember recent text for synthetic paste (Whispr Flow / TextExpander
+/// save → write → paste → restore). Ordinary copies must only compare
+/// against the latest value: A → B → A is a real change on the peer.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct LastSeen {
     /// Last N text hashes (most recent first). N = `TEXT_HISTORY`.
     pub text_history: std::collections::VecDeque<u64>,
+    /// A synthetic paste can restore an earlier clipboard after the kick.
+    /// A normal text commit or session reset ends that suppression.
+    suppress_restores: bool,
     /// Successfully sent/received image hash (over RGBA bytes).
     pub image: Option<u64>,
     /// RGBA hash of the most recent image rejected by the size cap. Lets the
@@ -187,6 +187,26 @@ impl ClipboardState {
 
     pub(crate) fn set_text(&self, hash: u64) {
         let mut g = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        g.suppress_restores = false;
+        Self::remember_text(&mut g, hash);
+    }
+
+    fn observe_text(&self, hash: u64, pending: Option<u64>, kicked: bool) -> TextSendDecision {
+        let mut g = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        let already_sent = g.text_history.front() == Some(&hash)
+            || (!kicked && g.suppress_restores && g.matches_text_hash(hash));
+        let decision = decide_text_send(hash, already_sent, pending, kicked);
+        if decision == TextSendDecision::Send {
+            Self::remember_text(&mut g, hash);
+            g.suppress_restores = kicked;
+        } else if kicked {
+            // The poll may have sent the transcript before its Cmd+V arrived.
+            g.suppress_restores = true;
+        }
+        decision
+    }
+
+    fn remember_text(g: &mut LastSeen, hash: u64) {
         // Skip duplicate (already at front of history).
         if g.text_history.front() == Some(&hash) {
             return;
@@ -799,6 +819,50 @@ pub(crate) fn decide_text_send(
     }
 }
 
+/// Process one non-empty text sample after the file-name guard.
+fn poll_text(
+    state: &ClipboardState,
+    pending: &mut Option<u64>,
+    text: &str,
+    kicked: bool,
+    in_flight: &AtomicBool,
+    tx: &mpsc::Sender<Packet>,
+) {
+    // A session reset clears the dedup stamps, including the one from
+    // locked_copy_local_text. Never send the local viewer's access link.
+    #[cfg(target_os = "macos")]
+    if [
+        wiredesk_browser_cli::VIEWER_URL,
+        wiredesk_browser_cli::VIEWER_URL_WITH_PORT,
+    ]
+    .iter()
+    .any(|url| {
+        text.split(url)
+            .skip(1)
+            .any(|tail| tail.starts_with("#token="))
+    }) {
+        *pending = None;
+        return;
+    }
+    let hash = hash_text(text);
+    match state.observe_text(hash, pending.take(), kicked) {
+        TextSendDecision::Skip => {}
+        TextSendDecision::Hold => *pending = Some(hash),
+        TextSendDecision::Send => {
+            if text.len() > MAX_CLIPBOARD_BYTES {
+                log::warn!(
+                    "clipboard: skipping push — {} bytes exceeds limit",
+                    text.len()
+                );
+                return;
+            }
+            log::debug!("clipboard: pushing {} bytes to host", text.len());
+            in_flight.store(true, Ordering::Release);
+            emit_offer_and_chunks(tx, FORMAT_TEXT_UTF8, text.as_bytes());
+        }
+    }
+}
+
 /// How long we keep suppressing a just-sent file's name if it later shows
 /// up as plain text (Finder's lazily-resolved filename-as-text — see
 /// `recent_file_names_contains`). Generous margin over the observed
@@ -1162,7 +1226,6 @@ pub fn spawn_poll_thread(
                 // on its first sighting, skipping the stability gate.
                 match locked_get_text(&mut clip) {
                     Ok(text) if !text.is_empty() => {
-                        let hash = hash_text(&text);
                         // Race guard (see comment above the file probe): a
                         // candidate text value that exactly matches a
                         // recently-sent file's name is Finder's
@@ -1171,62 +1234,21 @@ pub fn spawn_poll_thread(
                         // it (without shipping) so it never reaches the
                         // wire and overwrites the file on Host.
                         //
-                        // Deliberately do NOT `state.set_text(hash)` here
-                        // (Codex review, second pass): stamping it into the
-                        // normal sent-text dedup history would make a LATER
-                        // legitimate copy of that exact string look
-                        // "already sent" and get silently skipped, for as
-                        // long as it survives the 4-entry LRU — well past
-                        // this guard's own 30s window. Leaving the dedup
-                        // state untouched means a genuine future copy of
-                        // that text is unaffected; if the same lazy text is
-                        // still sitting unchanged once the window lapses,
-                        // it's shipped normally like any other text (the
-                        // race has long since resolved by then).
+                        // Do not stamp a skipped name: a later real copy of
+                        // that string should still be eligible for sending.
                         let is_pending_file_name =
                             recent_file_names_contains(&mut sent_file_names, &text, Instant::now());
                         if is_pending_file_name {
                             pending_text_hash = None;
                         } else {
-                            let already_sent = state.get().matches_text_hash(hash);
-                            match decide_text_send(
-                                hash,
-                                already_sent,
-                                pending_text_hash,
+                            poll_text(
+                                &state,
+                                &mut pending_text_hash,
+                                &text,
                                 paste_kicked,
-                            ) {
-                                TextSendDecision::Skip => {
-                                    pending_text_hash = None;
-                                }
-                                TextSendDecision::Hold => {
-                                    // copy-on-select drag fragment (or any value
-                                    // not yet stable for two ticks) — hold and
-                                    // re-check next poll instead of shipping it.
-                                    pending_text_hash = Some(hash);
-                                }
-                                TextSendDecision::Send => {
-                                    pending_text_hash = None;
-                                    state.set_text(hash);
-                                    let bytes = text.as_bytes();
-                                    if bytes.len() > MAX_CLIPBOARD_BYTES {
-                                        log::warn!(
-                                            "clipboard: skipping push — {} bytes exceeds limit",
-                                            bytes.len()
-                                        );
-                                    } else {
-                                        log::debug!(
-                                            "clipboard: pushing {} bytes to host",
-                                            bytes.len()
-                                        );
-                                        outgoing_text_in_flight.store(true, Ordering::Release);
-                                        emit_offer_and_chunks(
-                                            &outgoing_tx,
-                                            FORMAT_TEXT_UTF8,
-                                            bytes,
-                                        );
-                                    }
-                                }
-                            }
+                                &outgoing_text_in_flight,
+                                &outgoing_tx,
+                            );
                         }
                     }
                     _ => {
@@ -1387,7 +1409,11 @@ impl IncomingClipboard {
             expected_format: 0,
             received: BTreeMap::new(),
             received_total: 0,
+            #[cfg(not(test))]
             clip: arboard::Clipboard::new().ok(),
+            // Link tests also construct IncomingClipboard via the reader.
+            #[cfg(test)]
+            clip: None,
             incoming_progress,
             incoming_total,
             receive_images,
@@ -1782,7 +1808,7 @@ impl IncomingClipboard {
         // hash anyway would mean the next poll tick treats the user's
         // (un-replaced) clipboard as "fresh" and re-emits it, creating a
         // bidirectional re-emit loop. Mirrors `commit_text` / `commit_image`.
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(all(not(test), any(target_os = "macos", target_os = "windows")))]
         let wrote_ok = match clipboard_files::set_file_url(&path) {
             Ok(()) => {
                 log::debug!(
@@ -1797,18 +1823,10 @@ impl IncomingClipboard {
                 false
             }
         };
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        let wrote_ok = {
-            log::debug!(
-                "clipboard: wrote file {} ({} content bytes) from host (no pasteboard backend)",
-                path.display(),
-                content.len()
-            );
-            // No real pasteboard backend — treat as "ours" so tests stamp the
-            // dedup slot deterministically. Matches `commit_text` / `commit_image`
-            // which set `wrote_ok = self.clip.is_none()`.
-            true
-        };
+        // File publication bypasses arboard, so clip: None alone would still
+        // overwrite the developer's clipboard with a temporary test file.
+        #[cfg(any(test, not(any(target_os = "macos", target_os = "windows"))))]
+        let wrote_ok = true;
 
         if wrote_ok {
             self.state.set_file(hash);
@@ -1963,6 +1981,30 @@ mod tests {
     }
 
     // --- decide_text_send (copy-on-select debounce) ---
+
+    #[test]
+    fn recopy_multiline_after_one_line_sends_entire_block_once() {
+        let state = ClipboardState::new();
+        let mut pending = None;
+        let (tx, rx) = mpsc::channel();
+        let in_flight = AtomicBool::new(false);
+        let block = "строка 🚋\r\nвторая строка\n".repeat(300);
+        for text in [block.as_str(), "строка 🚋", block.as_str()] {
+            poll_text(&state, &mut pending, text, false, &in_flight, &tx);
+            assert!(rx.try_recv().is_err(), "wait for a stable selection");
+            poll_text(&state, &mut pending, text, false, &in_flight, &tx);
+            let offer = rx.try_recv().expect("stable selection must reach the host");
+            assert!(matches!(offer.message, Message::ClipOffer {
+                format: FORMAT_TEXT_UTF8, total_len
+            } if total_len as usize == text.len()));
+            for (i, chunk) in text.as_bytes().chunks(CHUNK_SIZE).enumerate() {
+                assert!(matches!(rx.try_recv().unwrap().message,
+                    Message::ClipChunk { index, data } if index as usize == i && data == chunk));
+            }
+            poll_text(&state, &mut pending, text, false, &in_flight, &tx);
+            assert!(rx.try_recv().is_err(), "no extra packets");
+        }
+    }
 
     #[test]
     fn debounce_holds_new_value_then_sends_when_stable() {
@@ -2272,19 +2314,69 @@ mod tests {
     }
 
     #[test]
-    fn text_history_dedups_whispr_inject_pattern() {
-        // Whispr Flow saves clipboard, writes transcript, paste's, restores.
-        // The poll thread sees: prev → new → prev → newer → prev → ...
-        // With a single-hash slot the resends loop forever; with the LRU
-        // history both `prev` and `new` stay in window so neither resends
-        // until something genuinely fresh arrives.
+    fn synthetic_restore_is_suppressed_until_the_next_ordinary_copy() {
+        use TextSendDecision::*;
+        for late_kick in [false, true] {
+            let state = ClipboardState::new();
+            state.set_text(1);
+            if late_kick {
+                assert_eq!(state.observe_text(2, Some(2), false), Send);
+                assert_eq!(state.observe_text(2, None, true), Skip);
+            } else {
+                assert_eq!(state.observe_text(2, None, true), Send);
+            }
+            assert_eq!(state.observe_text(1, None, false), Skip);
+            assert_eq!(state.observe_text(1, None, false), Skip);
+            assert_eq!(state.observe_text(3, None, false), Hold);
+            assert_eq!(state.observe_text(3, Some(3), false), Send);
+            assert_eq!(state.observe_text(1, None, false), Hold);
+            assert_eq!(state.observe_text(1, Some(1), false), Send);
+        }
+    }
+
+    #[test]
+    fn host_text_ends_restore_guard_without_echoing() {
+        use TextSendDecision::*;
         let state = ClipboardState::new();
-        state.set_text(0xAAAA); // prev (e.g. host-pushed text)
-        state.set_text(0xBBBB); // Whispr writes transcript
-                                // Whispr restores prev — must NOT mark as new.
-        assert!(state.get().matches_text_hash(0xAAAA));
-        // New transcript still detected as new.
-        assert!(!state.get().matches_text_hash(0xCCCC));
+        state.set_text(1);
+        assert_eq!(state.observe_text(2, None, true), Send);
+        state.set_text(3);
+        assert_eq!(state.observe_text(3, None, false), Skip);
+        assert_eq!(state.observe_text(1, None, false), Hold);
+        assert_eq!(state.observe_text(1, None, true), Send);
+        state.reset();
+        assert_eq!(state.observe_text(1, None, false), Hold);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn viewer_link_never_leaves_client_after_reset() {
+        let state = ClipboardState::new();
+        let (tx, rx) = mpsc::channel();
+        let mut pending = Some(42);
+        let busy = AtomicBool::new(false);
+        for url in [
+            wiredesk_browser_cli::VIEWER_URL,
+            wiredesk_browser_cli::VIEWER_URL_WITH_PORT,
+        ] {
+            let link = format!("{url}#token=test-only");
+            state.set_text(hash_text(&link));
+            state.reset();
+            for kick in [false, false, true] {
+                poll_text(&state, &mut pending, &link, kick, &busy, &tx);
+                assert_eq!(pending, None);
+                assert!(rx.try_recv().is_err());
+            }
+        }
+        poll_text(
+            &state,
+            &mut pending,
+            wiredesk_browser_cli::VIEWER_URL,
+            true,
+            &busy,
+            &tx,
+        );
+        assert!(rx.try_recv().is_ok());
     }
 
     #[test]

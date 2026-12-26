@@ -940,6 +940,19 @@ pub(crate) mod win_keys {
         ctrl && vk == vk::ESCAPE
     }
 
+    /// A consumed press owns all repeats and its release, even if capture or Ctrl changed.
+    pub(crate) fn consume_held_hotkey(
+        held: &mut std::collections::BTreeSet<u32>,
+        key: u32,
+        is_up: bool,
+    ) -> bool {
+        if is_up {
+            held.remove(&key)
+        } else {
+            held.contains(&key)
+        }
+    }
+
     /// Is this virtual key a modifier that may also reach the local desktop?
     ///
     /// Such modifiers are forwarded to the host **and** passed on to Windows,
@@ -1052,7 +1065,8 @@ mod windows_impl {
     use wiredesk_protocol::packet::Packet;
 
     use super::win_keys::{
-        compose_scancode, is_modifier_vk, is_win_toggle_capture, is_win_toggle_fullscreen,
+        compose_scancode, consume_held_hotkey, is_modifier_vk, is_win_toggle_capture,
+        is_win_toggle_fullscreen, vk,
     };
     use super::TapEvent;
 
@@ -1143,18 +1157,15 @@ mod windows_impl {
         let active = state.enabled.load(Ordering::SeqCst);
         let passive = state.passive.load(Ordering::SeqCst);
 
-        // The release half of a hotkey, whatever the mode is now: capture
-        // may well have been toggled by the press we swallowed a moment ago,
-        // so this check comes before any mode test.
-        if is_up {
-            let was_hotkey = state
+        // Check before testing capture or Ctrl: either can change during a press.
+        if matches!(vk, vk::RETURN | vk::ESCAPE)
+            && state
                 .hotkey_down
                 .lock()
-                .map(|mut down| down.remove(&vk))
-                .unwrap_or(false);
-            if was_hotkey {
-                return LRESULT(1);
-            }
+                .map(|mut held| consume_held_hotkey(&mut held, vk, is_up))
+                .unwrap_or(false)
+        {
+            return LRESULT(1);
         }
 
         // Hotkeys fire on key-down only, in both capture and passive mode,
@@ -1377,6 +1388,23 @@ mod win_keys_tests {
         assert!(is_win_toggle_capture(vk::ESCAPE, true));
         assert!(!is_win_toggle_capture(vk::ESCAPE, false));
         assert!(!is_win_toggle_capture(vk::RETURN, true));
+    }
+
+    #[test]
+    fn consumed_hotkey_swallows_repeats_until_release() {
+        use super::win_keys::consume_held_hotkey;
+        let mut held = std::collections::BTreeSet::new();
+        for key in [vk::RETURN, vk::ESCAPE] {
+            assert!(!consume_held_hotkey(&mut held, key, false));
+            held.insert(key); // Hook handled the initial Ctrl chord.
+            for _ in 0..3 {
+                assert!(consume_held_hotkey(&mut held, key, false));
+                assert!(!consume_held_hotkey(&mut held, 0x41, false));
+            }
+            assert!(consume_held_hotkey(&mut held, key, true));
+            assert!(!consume_held_hotkey(&mut held, key, false));
+            assert!(!consume_held_hotkey(&mut held, key, true));
+        }
     }
 
     #[test]

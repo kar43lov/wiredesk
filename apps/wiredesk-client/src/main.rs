@@ -41,10 +41,13 @@ use app::WireDeskApp;
 use config::ClientConfig;
 
 #[derive(Parser)]
-#[command(name = "wiredesk-client", about = "WireDesk client for macOS")]
+#[command(
+    name = "wiredesk-client",
+    about = "WireDesk client for macOS and Windows"
+)]
 pub struct Args {
-    /// Serial port (e.g., /dev/cu.usbserial-XXX). Overrides config.toml.
-    #[arg(short, long, default_value = "/dev/cu.usbserial-120")]
+    /// Serial port (e.g., COM3 or /dev/cu.usbserial-XXX). Overrides config.toml.
+    #[arg(short, long, default_value = config::DEFAULT_PORT)]
     port: String,
 
     /// Baud rate. Overrides config.toml.
@@ -55,11 +58,16 @@ pub struct Args {
     #[arg(long, default_value = "wiredesk-client")]
     name: String,
 
-    /// Transport to use: `serial` (USB-Serial null-modem, default) or
-    /// `bluetooth` (BLE Central scanning for the WireDesk host). Overrides
-    /// config.toml.
+    /// Transport: serial (USB null-modem), rfcomm (Bluetooth Classic),
+    /// or bluetooth (BLE, macOS only). Overrides config.toml.
     #[arg(long, default_value = "serial")]
     transport: String,
+}
+
+#[test]
+fn cli_defaults_match_platform_config() {
+    let args = Args::try_parse_from(["wiredesk-client"]).unwrap();
+    assert_eq!(args.port, ClientConfig::default().port);
 }
 
 fn main() {

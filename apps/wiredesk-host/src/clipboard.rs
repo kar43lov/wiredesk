@@ -425,7 +425,10 @@ fn build_offer_and_chunks(format: u8, payload: &[u8]) -> Vec<Message> {
 /// the system clipboard can hold all three, but the poll loop is single-
 /// slotted (`self.last: LastKind`) so we can only stamp one. Matches the
 /// poll() probe precedence: text takes priority, then image, then file.
-fn stamp_initial(clip: Option<&mut arboard::Clipboard>) -> LastKind {
+fn stamp_initial(
+    clip: Option<&mut arboard::Clipboard>,
+    poll_file: impl FnOnce() -> Option<PathBuf>,
+) -> LastKind {
     if let Some(clip) = clip {
         if let Ok(text) = locked_get_text(clip) {
             if !text.is_empty() {
@@ -450,7 +453,7 @@ fn stamp_initial(clip: Option<&mut arboard::Clipboard>) -> LastKind {
     // crate compiles on macOS for the dev loop, but `poll_cf_hdrop` returns
     // None there. Oversize files log a warning and don't stamp so the
     // runtime poll path is free to fire its toast on the first tick.
-    if let Some(path) = clipboard_files::poll_cf_hdrop() {
+    if let Some(path) = poll_file() {
         match pre_stamp_file_path(&path, MAX_FILE_BYTES) {
             FilePreStampOutcome::Stamped { name, hash } => {
                 log::info!(
@@ -603,7 +606,7 @@ impl ClipboardSync {
         // Win clipboard from a previous session (or from a foreign app).
         // Only the user's NEXT explicit Cmd+C produces a different hash
         // and triggers a real outbound sync.
-        let initial_last = stamp_initial(clip.as_mut());
+        let initial_last = stamp_initial(clip.as_mut(), clipboard_files::poll_cf_hdrop);
         Self {
             clip,
             last: initial_last,
@@ -1388,7 +1391,7 @@ impl ClipboardSync {
         // hash anyway would mean the next poll tick treats the user's
         // (un-replaced) clipboard as "fresh" and re-emits it, creating a
         // bidirectional re-emit loop. Mirrors `commit_text` / `commit_image`.
-        #[cfg(target_os = "windows")]
+        #[cfg(all(target_os = "windows", not(test)))]
         let wrote_ok = match clipboard_files::set_cf_hdrop(&path) {
             Ok(()) => {
                 log::debug!(
@@ -1403,18 +1406,10 @@ impl ClipboardSync {
                 false
             }
         };
-        #[cfg(not(target_os = "windows"))]
-        let wrote_ok = {
-            log::debug!(
-                "clipboard: wrote file {} ({} content bytes) from peer (no CF_HDROP backend)",
-                path.display(),
-                content.len()
-            );
-            // No real CF_HDROP backend — treat as "ours" so tests stamp the
-            // dedup slot deterministically. Matches `commit_text` /
-            // `commit_image` which set `wrote_ok = self.clip.is_none()`.
-            true
-        };
+        // CF_HDROP is independent of arboard: a test with clip: None must
+        // not replace the real Windows clipboard with a temporary file.
+        #[cfg(any(test, not(target_os = "windows")))]
+        let wrote_ok = true;
 
         if wrote_ok {
             self.last = LastKind::File(hash);
@@ -3179,17 +3174,18 @@ mod tests {
 
     #[test]
     fn host_stamp_initial_none_input_returns_none() {
-        // Sanity guard for the early-out path: with no `arboard::Clipboard`
-        // available, `stamp_initial` skips the text/image probes and falls
-        // through to the file probe, which returns `None` on non-Windows
-        // builds (no live CF_HDROP backend). Result: `LastKind::None`.
-        //
-        // NOTE: full text-priority assertion (text wins when both text and
-        // file are present) requires an `arboard::Clipboard` backend we
-        // can't fabricate in a unit test. Live AC verification owns that
-        // contract. The probe-order is fixed by the function body
-        // (text → image → file, lines 365-415) and reviewed at PR-time.
-        let last = stamp_initial(None);
+        let last = stamp_initial(None, || None);
         assert_eq!(last, LastKind::None, "no clipboard → no stamp");
+    }
+
+    #[test]
+    fn host_stamp_initial_probes_files_without_arboard() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("initial.txt");
+        std::fs::write(&file, b"initial").unwrap();
+        assert_eq!(
+            stamp_initial(None, || Some(file)),
+            LastKind::File(hash_bytes(b"initial"))
+        );
     }
 }
