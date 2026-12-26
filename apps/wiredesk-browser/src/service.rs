@@ -7,10 +7,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use wiredesk_browser::Hub;
 use wiredesk_exec_core::ipc::{
-    default_socket_path, read_packet_frame, write_connect, write_packet_frame, IpcConnect,
+    default_socket_path, read_packet_frame, relay_reader, write_connect, write_packet_frame,
+    IpcConnect,
 };
 use wiredesk_protocol::{
     message::{browser_supported, Message},
@@ -128,7 +129,9 @@ impl Drop for Service {
     fn drop(&mut self) {
         self.alive.store(false, Ordering::Release);
         if let Some(socket) = self.control.lock().unwrap().as_ref() {
-            let _ = socket.shutdown(Shutdown::Both);
+            // Wake the peer and interrupt writes. The reader observes
+            // cancellation itself, even during the handshake.
+            let _ = socket.shutdown(Shutdown::Write);
         }
         if let Some(worker) = self.worker.take() {
             worker.thread().unpark();
@@ -143,14 +146,13 @@ impl Drop for Service {
 
 fn relay(
     path: &Path,
-    alive: &AtomicBool,
+    alive: &Arc<AtomicBool>,
     status: &Mutex<String>,
     control: &Mutex<Option<UnixStream>>,
     hub: &Mutex<Hub>,
     host_version: &AtomicU8,
 ) -> io::Result<()> {
     let mut ipc = UnixStream::connect(path)?;
-    ipc.set_read_timeout(Some(Duration::from_secs(3)))?;
     ipc.set_write_timeout(Some(Duration::from_secs(2)))?;
     // Stop-check and control installation share the lock: Drop cannot miss
     // a socket that was still being connected and block joining the worker.
@@ -162,18 +164,33 @@ fn relay(
         *socket = Some(ipc.try_clone()?);
     }
     write_connect(&mut ipc, &IpcConnect::Browser)?;
-    match read_packet_frame(&mut ipc)?.message {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let hello = {
+        let mut reader = relay_reader(&ipc, || {
+            !alive.load(Ordering::Acquire) || Instant::now() >= deadline
+        })?;
+        read_packet_frame(&mut reader)
+    };
+    if !alive.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    if Instant::now() >= deadline {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    match hello?.message {
         Message::HelloAck { version, .. } if browser_supported(version) => {
             host_version.store(version, Ordering::Release);
         }
         Message::Error { msg, .. } => return Err(io::Error::other(msg)),
         _ => return Err(io::Error::other("unexpected browser handshake")),
     }
-    ipc.set_read_timeout(None)?;
-    *status.lock().unwrap() = "Браузерный доступ готов".to_owned();
     let connected = Arc::new(AtomicBool::new(true));
+    let running = alive.clone();
+    let watch = connected.clone();
+    let mut reader = relay_reader(&ipc, move || {
+        !running.load(Ordering::Acquire) || !watch.load(Ordering::Acquire)
+    })?;
     let reader_connected = connected.clone();
-    let mut reader = ipc.try_clone()?;
     let (tx, rx) = mpsc::sync_channel(64);
     let reader = thread::Builder::new()
         .name("browser-ipc-reader".into())
@@ -187,6 +204,7 @@ fn relay(
             }
             reader_connected.store(false, Ordering::Release);
         })?;
+    *status.lock().unwrap() = "Браузерный доступ готов".to_owned();
     while alive.load(Ordering::Acquire) && connected.load(Ordering::Acquire) {
         match rx.recv_timeout(Duration::from_millis(20)) {
             Ok(message) => hub.lock().unwrap().dispatch(message, false),
@@ -206,7 +224,8 @@ fn relay(
             }
         }
     }
-    let _ = ipc.shutdown(Shutdown::Both);
+    connected.store(false, Ordering::Release);
+    let _ = ipc.shutdown(Shutdown::Write);
     let _ = reader.join();
     Ok(())
 }
@@ -246,7 +265,6 @@ mod tests {
     use super::*;
     use std::io::Read;
     use std::os::unix::net::UnixListener;
-    use std::time::Instant;
     use wiredesk_exec_core::ipc::read_connect;
 
     fn listeners() -> [(TcpListener, u16); 2] {
@@ -292,29 +310,44 @@ mod tests {
         assert!(load_token(dir.path()).is_err());
     }
 
+    fn assert_idle(stream: &mut UnixStream) {
+        stream
+            .set_read_timeout(Some(Duration::from_millis(250)))
+            .unwrap();
+        let e = stream.read(&mut [0u8; 1]).unwrap_err();
+        assert!(matches!(
+            e.kind(),
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+        ));
+    }
+
+    fn hold_peer_open(stream: &mut UnixStream, release: mpsc::Receiver<()>) {
+        let limit = Duration::from_secs(3);
+        stream.set_read_timeout(Some(limit)).unwrap();
+        assert_eq!(stream.read(&mut [0u8; 1]).unwrap(), 0);
+        // Closing the peer on EOF could unblock the service's reader and
+        // conceal a stalled join. Keep it open until Drop actually returns.
+        release.recv_timeout(limit).unwrap();
+    }
+
     #[test]
     fn idle_service_reconnects_without_remote_requests_and_drop_releases_ports() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ipc.sock");
         let ipc = UnixListener::bind(&path).unwrap();
         let (tx, rx) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
         let mock = thread::spawn(move || {
             let (mut first, _) = ipc.accept().unwrap();
             ack(&mut first);
-            first
-                .set_read_timeout(Some(Duration::from_millis(250)))
-                .unwrap();
-            let e = first.read(&mut [0u8; 1]).unwrap_err();
-            assert!(matches!(
-                e.kind(),
-                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-            ));
+            assert_idle(&mut first);
             tx.send(()).unwrap();
             first.shutdown(Shutdown::Both).unwrap();
             let (mut second, _) = ipc.accept().unwrap();
             ack(&mut second);
+            assert_idle(&mut second);
             tx.send(()).unwrap();
-            assert_eq!(second.read(&mut [0u8; 1]).unwrap(), 0);
+            hold_peer_open(&mut second, wait);
         });
         let sockets = listeners();
         let ports = [
@@ -341,11 +374,41 @@ mod tests {
         panel.read_to_string(&mut html).unwrap();
         assert!(html.starts_with("HTTP/1.1 200"));
         rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(service.host_version.load(Ordering::Acquire), 4);
+        let start = Instant::now();
         drop(service);
+        assert!(start.elapsed() < Duration::from_secs(1));
+        release.send(()).unwrap();
         mock.join().unwrap();
         for port in ports {
             TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).unwrap();
         }
+    }
+
+    #[test]
+    fn a_partial_handshake_still_times_out_without_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ipc.sock");
+        let ipc = UnixListener::bind(&path).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mock = thread::spawn(move || {
+            let (mut stream, _) = ipc.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            read_connect(&mut stream).unwrap();
+            let start = Instant::now();
+            stream.write_all(&[0, 0]).unwrap();
+            assert_eq!(stream.read(&mut [0u8; 1]).unwrap(), 0);
+            tx.send(start.elapsed()).unwrap();
+        });
+        let service = Service::start_with(path, "test-key".into(), listeners()).unwrap();
+        let elapsed = rx.recv_timeout(Duration::from_secs(6)).unwrap();
+        // A 100 ms cancellation check must not end the handshake early.
+        assert!(elapsed >= Duration::from_secs(2));
+        assert_eq!(service.host_version.load(Ordering::Acquire), 0);
+        drop(service);
+        mock.join().unwrap();
     }
 
     #[test]
@@ -354,17 +417,19 @@ mod tests {
         let path = dir.path().join("ipc.sock");
         let ipc = UnixListener::bind(&path).unwrap();
         let (tx, rx) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
         let mock = thread::spawn(move || {
             let (mut stream, _) = ipc.accept().unwrap();
             read_connect(&mut stream).unwrap();
             tx.send(()).unwrap();
-            assert_eq!(stream.read(&mut [0u8; 1]).unwrap(), 0);
+            hold_peer_open(&mut stream, wait);
         });
         let service = Service::start_with(path, "test-key".into(), listeners()).unwrap();
         rx.recv_timeout(Duration::from_secs(3)).unwrap();
         let start = Instant::now();
         drop(service);
         assert!(start.elapsed() < Duration::from_secs(1));
+        release.send(()).unwrap();
         mock.join().unwrap();
     }
 }

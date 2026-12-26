@@ -107,6 +107,46 @@ pub fn write_frame<W: Write>(w: &mut W, payload: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// Read from a cloned blocking IPC socket until cancelled, including in
+/// the middle of a frame. The read timeout is shared with the original
+/// socket, which should only be used for writes while the relay runs.
+///
+/// On macOS, shutting down the read half concurrently with recv can
+/// strand the reader even with a timeout. Signal cancellation, shut down
+/// only the write half to notify the peer, then join before dropping it.
+#[cfg(target_os = "macos")]
+pub fn relay_reader(
+    stream: &std::os::unix::net::UnixStream,
+    cancelled: impl Fn() -> bool,
+) -> io::Result<impl Read> {
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    struct Reader<F> {
+        stream: UnixStream,
+        cancelled: F,
+    }
+
+    impl<F: Fn() -> bool> Read for Reader<F> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            use io::ErrorKind::{Interrupted, TimedOut, WouldBlock};
+
+            while !(self.cancelled)() {
+                // Retry only this read. read_exact keeps bytes already read.
+                match self.stream.read(buf) {
+                    Err(e) if matches!(e.kind(), WouldBlock | TimedOut | Interrupted) => continue,
+                    result => return result,
+                }
+            }
+            Ok(0)
+        }
+    }
+
+    let stream = stream.try_clone()?;
+    stream.set_read_timeout(Some(Duration::from_millis(100)))?;
+    Ok(Reader { stream, cancelled })
+}
+
 /// Read a length-prefixed frame. Reject lengths > MAX_FRAME_BYTES so
 /// we don't allocate gigabytes on a malformed peer.
 pub fn read_frame<R: Read>(r: &mut R) -> io::Result<Vec<u8>> {

@@ -2274,20 +2274,19 @@ impl WireDeskApp {
 
 impl WireDeskApp {
     fn repaint_interval(&self, focused: Option<bool>, desktop_active: bool) -> Duration {
-        if self.capturing
-            || desktop_active
-            || self.fullscreen
+        if desktop_active
             || self.fullscreen_cmd_at.is_some()
             || self.pending_position_restore.is_some()
         {
             return Duration::from_millis(16);
         }
+        // Losing focus pauses the tap but keeps capture and fullscreen intent.
         // egui 0.31 subtracts one predicted frame (~17 ms) from the delay.
         // A 16 ms idle timer therefore continuously redraws a static window.
         Duration::from_millis(match focused {
             Some(false) => 100,
-            Some(true) => 50,
-            None => 16,
+            Some(true) if !self.capturing && !self.fullscreen => 50,
+            _ => 16,
         })
     }
 }
@@ -2382,8 +2381,7 @@ impl eframe::App for WireDeskApp {
             }
         }
 
-        // Re-check Accessibility permission periodically. update() runs at
-        // ~60fps; we throttle to once every 2s — enough for the UI to react
+        // Re-check Accessibility permission once every 2s so the UI reacts
         // when the user grants permission via System Settings without
         // hammering the (potentially slow) sync IPC call to SystemServices.
         if self.last_perm_check.elapsed() >= Duration::from_secs(2) {
@@ -2997,28 +2995,82 @@ mod tests {
     }
 
     #[test]
-    fn only_windows_without_capture_or_desktop_work_can_slow_down() {
+    fn background_fullscreen_pauses_redraw_and_resumes_capture_on_focus() {
+        let mut app = make_app();
+        app.state = ConnectionState::Connected;
+        app.capturing = true;
+        app.fullscreen = true;
+        app.dock_icon_apply_count = 4;
+        app.offscreen_check = None;
+        app.permission_granted = false;
+        let ctx = egui::Context::default();
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut time = 0.0;
+        for focused in [true, false, true] {
+            // Let egui's startup repaints and animations settle.
+            let mut delay = Duration::ZERO;
+            for _ in 0..12 {
+                time += 0.1;
+                let mut input = egui::RawInput {
+                    focused,
+                    time: Some(time),
+                    ..Default::default()
+                };
+                let viewport = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+                viewport.focused = Some(focused);
+                // Borderless windows aren't reported as native fullscreen.
+                viewport.fullscreen = Some(false);
+                // Avoid changing the native window level or polling permissions.
+                app.above_menu_bar = focused;
+                app.last_perm_check = Instant::now();
+                let output = ctx.run(input, |ctx| {
+                    eframe::App::update(&mut app, ctx, &mut frame);
+                });
+                delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+                assert!(app.capturing && app.fullscreen);
+                let tap = app.tap_handle.as_ref().unwrap();
+                assert_eq!(tap.is_enabled(), focused);
+                assert!(!tap.is_passive());
+            }
+            if !focused {
+                assert!(delay > Duration::ZERO, "continuous background redraw");
+                assert!(delay <= Duration::from_millis(100));
+            }
+        }
+    }
+
+    #[test]
+    fn background_timer_respects_desktop_and_window_transitions() {
         let mut app = make_app();
         let fast = Duration::from_millis(16);
-        assert_eq!(app.repaint_interval(None, false), fast);
-        assert_eq!(
-            app.repaint_interval(Some(true), false),
-            Duration::from_millis(50)
-        );
-        assert_eq!(
-            app.repaint_interval(Some(false), false),
-            Duration::from_millis(100)
-        );
-        assert_eq!(app.repaint_interval(Some(false), true), fast);
-        app.capturing = true;
-        assert_eq!(app.repaint_interval(Some(true), false), fast);
-        assert_eq!(app.repaint_interval(Some(false), false), fast);
-        app.capturing = false;
-        app.fullscreen_cmd_at = Some(Instant::now());
-        assert_eq!(app.repaint_interval(Some(false), false), fast);
-        app.fullscreen_cmd_at = None;
-        app.fullscreen = true;
-        assert_eq!(app.repaint_interval(Some(false), false), fast);
+        for (capturing, fullscreen) in [(false, false), (true, false), (false, true), (true, true)]
+        {
+            app.capturing = capturing;
+            app.fullscreen = fullscreen;
+            assert_eq!(app.repaint_interval(None, false), fast);
+            let active = if capturing || fullscreen {
+                fast
+            } else {
+                Duration::from_millis(50)
+            };
+            assert_eq!(app.repaint_interval(Some(true), false), active);
+            assert_eq!(
+                app.repaint_interval(Some(false), false),
+                Duration::from_millis(100)
+            );
+            assert_eq!(app.repaint_interval(Some(false), true), fast);
+            app.fullscreen_cmd_at = Some(Instant::now());
+            assert_eq!(app.repaint_interval(Some(false), false), fast);
+            app.fullscreen_cmd_at = None;
+            app.pending_position_restore = Some(PendingRestore {
+                pos: egui::Pos2::ZERO,
+                size: egui::vec2(640.0, 480.0),
+                next_at: Instant::now(),
+                attempts: 0,
+            });
+            assert_eq!(app.repaint_interval(Some(false), false), fast);
+            app.pending_position_restore = None;
+        }
     }
 
     #[cfg(target_os = "macos")]
