@@ -46,20 +46,20 @@ use config::ClientConfig;
     about = "WireDesk client for macOS and Windows"
 )]
 pub struct Args {
-    /// Serial port (e.g., COM3 or /dev/cu.usbserial-XXX). Overrides config.toml.
+    /// Serial port (e.g., COM3 or /dev/cu.usbserial-XXX). Overrides the saved port.
     #[arg(short, long, default_value = config::DEFAULT_PORT)]
     port: String,
 
-    /// Baud rate. Overrides config.toml.
+    /// Baud rate. Overrides the saved baud rate.
     #[arg(short, long, default_value = "115200")]
     baud: u32,
 
-    /// Client display name. Overrides config.toml.
+    /// Client display name. Overrides the saved name.
     #[arg(long, default_value = "wiredesk-client")]
     name: String,
 
     /// Transport: serial (USB null-modem), rfcomm (Bluetooth Classic),
-    /// or bluetooth (BLE, macOS only). Overrides config.toml.
+    /// or bluetooth (BLE, macOS only). Overrides the saved transport.
     #[arg(long, default_value = "serial")]
     transport: String,
 }
@@ -93,10 +93,13 @@ fn main() {
         }
     };
 
-    // Resolve config: defaults → config.toml → CLI args (override).
-    let toml_cfg = ClientConfig::load();
+    // Let --help exit without loading any user settings.
     let matches = Args::command().get_matches();
-    let cfg = config::merge_args(&matches, toml_cfg);
+    let mut cfg = config::merge_args(&matches, ClientConfig::load());
+    let transport_cfg = config::to_transport_config(&cfg);
+    // A legacy BLE selection maps to serial on Windows. The log, status
+    // row and Settings panel must agree with the transport we requested.
+    cfg.transport.clone_from(&transport_cfg.transport);
 
     log::info!("WireDesk Client");
     log::info!("log dir: {}", logging::log_dir().display());
@@ -114,8 +117,6 @@ fn main() {
     // spins up means a file-paste landing within the first poll tick
     // never races a half-finished vacuum on the same directory.
     clipboard::run_startup_vacuum(Duration::from_secs(24 * 3600));
-
-    let transport_cfg = config::to_transport_config(&cfg);
 
     // macOS only asks for the Bluetooth privacy grant when a running app
     // creates a CBCentralManager; a worker thread that touches IOBluetooth
@@ -341,8 +342,7 @@ fn main() {
         });
     }
 
-    // Keyboard tap (macOS only — no-op elsewhere). Initially disabled;
-    // enable() is called when the user enters capture-mode.
+    // The macOS tap and Windows hook start with capture disabled.
     let tap_handle = keyboard_tap::start(
         outgoing_tx.clone(),
         tap_events_tx,

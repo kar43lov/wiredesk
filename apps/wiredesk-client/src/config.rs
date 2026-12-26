@@ -193,6 +193,11 @@ pub const DEFAULT_PORT: &str = "COM3";
 #[cfg(not(target_os = "windows"))]
 pub const DEFAULT_PORT: &str = "/dev/cu.usbserial-120";
 
+// On Windows the host already owns WireDesk/config.toml. Even a window
+// move writes a full client config, which would discard host-only settings.
+const WINDOWS_CLIENT_FILE: &str = "client.toml";
+const CONFIG_FILE: &str = "config.toml";
+
 impl Default for ClientConfig {
     fn default() -> Self {
         Self {
@@ -227,7 +232,11 @@ impl ClientConfig {
         dirs::config_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join("WireDesk")
-            .join("config.toml")
+            .join(if cfg!(windows) {
+                WINDOWS_CLIENT_FILE
+            } else {
+                CONFIG_FILE
+            })
     }
 
     pub fn load() -> Self {
@@ -239,26 +248,74 @@ impl ClientConfig {
     }
 
     pub fn load_from(path: &Path) -> Self {
+        Self::try_load_from(path).unwrap_or_else(|e| {
+            log::warn!("could not load {}: {e}; using defaults", path.display());
+            Self::default()
+        })
+    }
+
+    // Both startup and the first geometry save must see the legacy settings.
+    // A failed read is not a first run: auto-save must leave the file alone.
+    fn try_load_from(path: &Path) -> io::Result<Self> {
+        let invalid = |_| io::Error::new(io::ErrorKind::InvalidData, "invalid client settings");
         match fs::read_to_string(path) {
-            Ok(s) => match toml::from_str::<ClientConfig>(&s) {
-                Ok(cfg) => cfg,
-                Err(e) => {
-                    log::warn!(
-                        "config parse error at {}: {e}; using defaults",
-                        path.display()
-                    );
-                    Self::default()
-                }
-            },
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Self::default(),
-            Err(e) => {
-                log::warn!(
-                    "config read error at {}: {e}; using defaults",
-                    path.display()
-                );
-                Self::default()
-            }
+            Ok(text) => return toml::from_str(&text).map_err(invalid),
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            Err(_) if !path.ends_with(WINDOWS_CLIENT_FILE) => return Ok(Self::default()),
+            Err(_) => {}
         }
+
+        let legacy = path.with_file_name(CONFIG_FILE);
+        let text = match fs::read_to_string(&legacy) {
+            Ok(text) => text,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e),
+        };
+        let mut table: toml::Table = toml::from_str(&text).map_err(invalid)?;
+        // Generated client files include client_name. Hand-written files
+        // may only contain one toggle. Never guess based on a shared port,
+        // transport or receive_files setting.
+        let host_keys = ["host_name", "run_on_startup", "start_browser"];
+        let client_keys = [
+            "client_name",
+            "preferred_monitor",
+            "send_images",
+            "receive_images",
+            "send_text",
+            "receive_text",
+            "send_files",
+            "swap_option_command",
+            "window_x",
+            "window_y",
+            "window_w",
+            "window_h",
+        ];
+        if host_keys.iter().any(|key| table.contains_key(*key))
+            || !client_keys.iter().any(|key| table.contains_key(*key))
+        {
+            // Host or ambiguous file. Don't adopt a connection target or
+            // opt in to file uploads. Defaults must still respect explicit
+            // clipboard opt-outs, including on the first geometry write.
+            table.retain(|key, value| {
+                matches!(
+                    key,
+                    "send_text"
+                        | "receive_text"
+                        | "send_images"
+                        | "receive_images"
+                        | "send_files"
+                        | "receive_files"
+                ) && value.as_bool() == Some(false)
+            });
+        }
+        table.try_into().map_err(invalid)
+    }
+
+    pub fn set_window_geometry(&mut self, x: f32, y: f32, w: f32, h: f32) {
+        self.window_x = Some(round_point(x));
+        self.window_y = Some(round_point(y));
+        self.window_w = Some(round_point(w));
+        self.window_h = Some(round_point(h));
     }
 
     pub fn save_to(&self, path: &Path) -> io::Result<()> {
@@ -338,11 +395,8 @@ fn round_point(v: f32) -> i32 {
 /// Path-parameterised form of [`save_window_geometry`] so the read-modify-write
 /// behaviour is testable against a temp file.
 pub fn save_window_geometry_to(path: &Path, x: f32, y: f32, w: f32, h: f32) -> io::Result<()> {
-    let mut cfg = ClientConfig::load_from(path);
-    cfg.window_x = Some(round_point(x));
-    cfg.window_y = Some(round_point(y));
-    cfg.window_w = Some(round_point(w));
-    cfg.window_h = Some(round_point(h));
+    let mut cfg = ClientConfig::try_load_from(path)?;
+    cfg.set_window_geometry(x, y, w, h);
     cfg.save_to(path)
 }
 
@@ -460,6 +514,163 @@ mod tests {
             assert!(DEFAULT_PORT.starts_with("COM"), "{DEFAULT_PORT}");
         } else {
             assert!(DEFAULT_PORT.starts_with("/dev/"), "{DEFAULT_PORT}");
+        }
+    }
+
+    #[test]
+    fn client_uses_its_own_settings_file_on_windows() {
+        let expected = if cfg!(windows) {
+            "client.toml"
+        } else {
+            "config.toml"
+        };
+        assert!(ClientConfig::config_path().ends_with(Path::new("WireDesk").join(expected)));
+    }
+
+    #[test]
+    fn windows_first_run_creates_only_client_settings() {
+        let dir = tempdir().unwrap();
+        let new = dir.path().join("client.toml");
+        assert_eq!(ClientConfig::load_from(&new), ClientConfig::default());
+        assert!(!new.exists());
+        save_window_geometry_to(&new, 1., 2., 520., 760.).unwrap();
+        assert!(new.is_file());
+        assert!(!dir.path().join("config.toml").exists());
+    }
+
+    #[test]
+    fn windows_invalid_legacy_settings_prevent_automatic_migration() {
+        let dir = tempdir().unwrap();
+        let old = dir.path().join("config.toml");
+        let new = dir.path().join("client.toml");
+        for bytes in [
+            b"port = 'marker".as_slice(),
+            b"send_text = 'marker'",
+            b"\xff",
+        ] {
+            fs::write(&old, bytes).unwrap();
+            let err = save_window_geometry_to(&new, 1., 2., 520., 760.).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(!err.to_string().contains("marker"));
+            assert!(!new.exists());
+            assert_eq!(fs::read(&old).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn windows_ambiguous_settings_preserve_only_explicit_restrictions() {
+        let dir = tempdir().unwrap();
+        let old = dir.path().join("config.toml");
+        let new = dir.path().join("client.toml");
+        let text = "port = 'COM19'\nreceive_files = false";
+        fs::write(&old, text).unwrap();
+        let cfg = ClientConfig::load_from(&new);
+        assert_eq!(cfg.port, DEFAULT_PORT);
+        assert!(!cfg.receive_files);
+        save_window_geometry_to(&new, 1., 2., 520., 760.).unwrap();
+        assert!(!ClientConfig::load_from(&new).receive_files);
+        assert_eq!(fs::read_to_string(&old).unwrap(), text);
+    }
+
+    #[test]
+    fn windows_geometry_preserves_legacy_client_settings_and_original_file() {
+        let dir = tempdir().unwrap();
+        let old = dir.path().join("config.toml");
+        let new = dir.path().join("client.toml");
+        let client = ClientConfig {
+            port: "COM19".into(),
+            baud: 3_000_000,
+            client_name: "legacy".into(),
+            send_text: false,
+            send_images: false,
+            receive_files: false,
+            ..Default::default()
+        };
+        client.save_to(&old).unwrap();
+        let bytes = fs::read(&old).unwrap();
+        assert_eq!(ClientConfig::load_from(&new), client);
+        assert!(!new.exists());
+
+        // Moving the window can be the first write, before any explicit Save.
+        save_window_geometry_to(&new, 1., 2., 520., 760.).unwrap();
+        let mut saved = ClientConfig::load_from(&new);
+        assert_eq!(restore_window_geometry(&saved), Some((1., 2., 520., 760.)));
+        assert_eq!(saved.port, client.port);
+        assert!(!saved.send_text && !saved.send_images && !saved.receive_files);
+        saved.port = "COM24".into();
+        saved.save_to(&new).unwrap();
+        assert_eq!(ClientConfig::load_from(&new), saved);
+        assert_eq!(fs::read(&old).unwrap(), bytes);
+    }
+
+    #[test]
+    fn windows_client_ignores_host_and_ambiguous_configs() {
+        for marker in [
+            "host_name = 'desktop'\nrun_on_startup = true\nstart_browser = true",
+            "client_name = 'mixed'\nrun_on_startup = false",
+            "client_name = 'mixed'\nstart_browser = false",
+            "host_name = 'desktop'\nsend_files = true",
+            "# client_name = 'comment only'",
+            "[rfcomm]\nclient_name = 'nested'",
+        ] {
+            let dir = tempdir().unwrap();
+            let old = dir.path().join("config.toml");
+            let new = dir.path().join("client.toml");
+            let bytes = format!("port = 'COM19'\nbaud = 3000000\n{marker}\n");
+            fs::write(&old, &bytes).unwrap();
+            assert_eq!(ClientConfig::load_from(&new), ClientConfig::default());
+            save_window_geometry_to(&new, 10., 20., 520., 760.).unwrap();
+            assert_eq!(ClientConfig::load_from(&new).port, DEFAULT_PORT);
+            assert_eq!(fs::read_to_string(&old).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn windows_mixed_settings_keep_clipboard_opt_outs_without_enabling_uploads() {
+        let dir = tempdir().unwrap();
+        let old = dir.path().join("config.toml");
+        let new = dir.path().join("client.toml");
+        let text = "host_name = 'desktop'\nport = 'COM19'\ntransport = 'rfcomm'\n\
+                    send_text = false\nreceive_text = false\n\
+                    send_images = false\nreceive_images = false\n\
+                    send_files = true\nreceive_files = false";
+        fs::write(&old, text).unwrap();
+        let before = ClientConfig::load_from(&new);
+        assert!(!before.send_text && !before.send_images && !before.send_files);
+        assert!(!before.receive_text && !before.receive_images && !before.receive_files);
+        save_window_geometry_to(&new, 1., 2., 520., 760.).unwrap();
+        let cfg = ClientConfig::load_from(&new);
+        assert!(!cfg.send_text && !cfg.send_images && !cfg.send_files);
+        assert!(!cfg.receive_text && !cfg.receive_images && !cfg.receive_files);
+        assert_eq!(cfg.transport, "serial");
+        assert_eq!(cfg.port, DEFAULT_PORT);
+        assert_eq!(fs::read_to_string(&old).unwrap(), text);
+    }
+
+    #[test]
+    fn windows_client_preserves_hand_written_clipboard_opt_out() {
+        let dir = tempdir().unwrap();
+        let old = dir.path().join("config.toml");
+        let new = dir.path().join("client.toml");
+        fs::write(&old, "send_text = false\nport = 'COM42'").unwrap();
+        let cfg = ClientConfig::load_from(&new);
+        assert!(!cfg.send_text);
+        assert_eq!(cfg.port, "COM42");
+    }
+
+    #[test]
+    fn windows_geometry_does_not_replace_unreadable_or_invalid_settings() {
+        let dir = tempdir().unwrap();
+        let old = dir.path().join("config.toml");
+        let new = dir.path().join("client.toml");
+        fs::write(&old, "client_name = 'old'\nsend_files = true").unwrap();
+        for bytes in [b"port = 'marker".as_slice(), b"port = 42", b"\xff"] {
+            fs::write(&new, bytes).unwrap();
+            assert_eq!(ClientConfig::load_from(&new), ClientConfig::default());
+            let err = save_window_geometry_to(&new, 1., 2., 520., 760.).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(!err.to_string().contains("marker"));
+            assert_eq!(fs::read(&new).unwrap(), bytes);
         }
     }
 
