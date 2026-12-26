@@ -9,13 +9,8 @@
 //!
 //! Scope and memory-ownership notes: see the core module.
 //!
-//! 🔴 **Threading:** the host calls these straight through, without the
-//! `wiredesk_core::clipboard_lock` the client's copy of this module holds.
-//! That is only correct because the host's entire clipboard — arboard and
-//! `CF_HDROP` alike — runs on the session tick loop and nowhere else. Put a
-//! clipboard call on a second thread here (a UI action, a background
-//! prefetch) and it has to take that lock first, or Windows starts answering
-//! `ClipboardLocked` and pastes vanish without an error anyone sees.
+//! The host's `locked_*` wrappers serialize CF_HDROP reads and writes with
+//! arboard. Querying the sequence number alone does not open the clipboard.
 
 // `set_cf_hdrop` and the error type only have callers inside
 // `cfg(windows)` blocks; re-exporting them unconditionally keeps this

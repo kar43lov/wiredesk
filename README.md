@@ -84,10 +84,10 @@ network listener. See `docs/browser.md` for controls and limitations.
 
 ### Clipboard
 
-- **Text, PNG images and single files**, both directions, polled every 200 ms. Limits: 256 KB of UTF-8 text, 1 MB encoded image, 20 MB file.
+- **Clipboard sync** transfers up to 256 KiB of UTF-8 text, 20 MiB of encoded PNG data or one file up to 20 MiB in either direction. On a live link both ends check for changes about every 40 ms. The client confirms an isolated text copy after 80 ms and waits for 200 ms of quiet during rapid selection changes. Transfer time depends on the link.
 - **Sending files is opt-in** (`Send files` checkbox, off by default), so a stray `Cmd+C` on a file never leaves the machine. Receiving files, text and images sync automatically; six independent checkboxes cover send/receive × text/image plus the two file directions.
 - **Cancel** on any transfer in flight — abort a large image without dropping the session.
-- **Dictation-tool paste works.** A synthetic `Cmd+V` from Whispr Flow or TextExpander is recognised by its event source and held until the outgoing clipboard sync finishes (4 s cap), so the host pastes what you just dictated rather than the previous clipboard.
+- **Dictation on Mac.** A synthetic `Cmd+V` wakes the clipboard reader immediately. The client waits up to 4 seconds for a pending text send and gives the host another 400 ms to apply it.
 
 ### The link, and living with it
 

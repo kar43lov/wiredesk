@@ -1,8 +1,8 @@
-//! Clipboard sync — Mac side.
+//! Clipboard sync — client side.
 //!
-//! Polls the local Mac clipboard once per CLIP_POLL_INTERVAL. When the text
-//! changes we send it to Host via outgoing channel as a ClipOffer + N×ClipChunk.
-//! Incoming clipboard messages are reassembled and written to the Mac
+//! Sample the OS change counter frequently, with a slower full read as a
+//! backstop for lazy data and session resets. Send stable text as a ClipOffer
+//! and N×ClipChunk. Incoming messages are reassembled and written to the local
 //! clipboard. A hash of the last known content is tracked so we don't echo
 //! back what we just received (loop avoidance).
 
@@ -45,32 +45,113 @@ fn locked_get_image(
 }
 
 #[allow(clippy::disallowed_methods)] // the blessed call site
-fn locked_set_text(clip: &mut arboard::Clipboard, text: String) -> Result<(), arboard::Error> {
+fn locked_set_text(
+    clip: &mut arboard::Clipboard,
+    text: String,
+    state: &ClipboardState,
+    hash: u64,
+) -> Result<(), arboard::Error> {
     let _guard = wiredesk_core::clipboard_lock::hold();
-    clip.set_text(text)
+    clip.set_text(text)?;
+    // The poller may run as soon as the OS write finishes. Publish the
+    // successful write before another thread can read it back.
+    state.set_text(hash);
+    Ok(())
 }
 
 #[allow(clippy::disallowed_methods)] // the blessed call site
 fn locked_set_image(
     clip: &mut arboard::Clipboard,
     img: arboard::ImageData<'_>,
+    state: &ClipboardState,
+    hash: u64,
 ) -> Result<(), arboard::Error> {
     let _guard = wiredesk_core::clipboard_lock::hold();
-    clip.set_image(img)
+    clip.set_image(img)?;
+    state.set_image(hash);
+    Ok(())
 }
 
-const CLIP_POLL_INTERVAL: Duration = Duration::from_millis(200);
+const CHANGE_POLL: Duration = Duration::from_millis(40);
+const FULL_POLL: Duration = Duration::from_millis(200);
+const SINGLE_COPY: Duration = Duration::from_millis(80);
+const SELECTION_PAUSE: Duration = Duration::from_millis(200);
+const PASTE_HOLD: Duration = Duration::from_millis(200);
+
+/// Short ticks observe the generation only. Expensive image reads keep
+/// their former idle cadence, independently of text confirmation ticks.
+#[derive(Default)]
+struct PollSchedule {
+    last_full: Option<Instant>,
+    enabled: (bool, bool),
+    file_retry: Option<Instant>,
+}
+
+impl PollSchedule {
+    fn full_read(&mut self, now: Instant, changed: bool, text: bool, images: bool) -> bool {
+        let enabled = (text, images);
+        let due = changed
+            || self.enabled != enabled
+            || self
+                .last_full
+                .is_none_or(|last| now.duration_since(last) >= FULL_POLL);
+        self.enabled = enabled;
+        if due {
+            self.last_full = Some(now);
+        }
+        due
+    }
+
+    /// An early file read can fail while the owning app is still publishing
+    /// the item. Retry once, before confirming a possible filename as text.
+    fn probe_file(
+        &mut self,
+        now: Instant,
+        count: &mut i64,
+        enabled: bool,
+        probe: impl FnOnce(&mut i64, bool) -> Option<PathBuf>,
+    ) -> (bool, Option<PathBuf>) {
+        let previous = *count;
+        let retry = enabled && self.file_retry.is_some_and(|at| now >= at);
+        let path = probe(count, retry);
+        let changed = *count != previous;
+        if changed || retry || !enabled {
+            self.file_retry = (changed && enabled && path.is_none()).then_some(now + SINGLE_COPY);
+        }
+        (changed, path.filter(|_| enabled))
+    }
+}
+
+fn wait_for_paste(rx: &mpsc::Receiver<()>, interval: Duration) -> bool {
+    let start = Instant::now();
+    let mut kicked = match rx.recv_timeout(interval) {
+        Ok(()) => true,
+        Err(mpsc::RecvTimeoutError::Timeout) => false,
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            // No keyboard tap (e.g. missing permissions). An empty closed
+            // channel returns immediately and would otherwise spin forever.
+            thread::sleep(interval.saturating_sub(start.elapsed()));
+            return false;
+        }
+    };
+    // Include a kick racing the timeout, and coalesce multiple queued kicks.
+    while rx.try_recv().is_ok() {
+        kicked = true;
+    }
+    kicked
+}
 
 /// Explicit UI copy, serialized with every background pasteboard call.
 #[cfg(target_os = "macos")]
 #[allow(clippy::disallowed_methods)]
 pub fn locked_copy_local_text(text: String, state: &ClipboardState) -> Result<(), arboard::Error> {
+    let hash = hash_text(&text);
     let _guard = wiredesk_core::clipboard_lock::hold();
     let mut clipboard = arboard::Clipboard::new()?;
-    clipboard.set_text(text.clone())?;
+    clipboard.set_text(text)?;
     // Publish suppression before releasing the pasteboard lock, so the
     // poll thread cannot see this access key as new outbound text.
-    state.set_text(hash_text(&text));
+    state.set_text(hash);
     Ok(())
 }
 /// Per-chunk byte cap: everything a `ClipChunk` can carry.
@@ -119,7 +200,7 @@ pub(crate) struct LastSeen {
     pub image: Option<u64>,
     /// RGBA hash of the most recent image rejected by the size cap. Lets the
     /// poll thread short-circuit the expensive RGBA→PNG re-encode (and the
-    /// repeated toast emission) for the same buffer on every 500 ms tick —
+    /// repeated toast emission) for the same buffer on every full read —
     /// AC4 expects one toast per oversize event, not one per poll.
     pub oversize_image: Option<u64>,
     /// Hash of the most recent file content (raw file bytes) sent or
@@ -757,9 +838,9 @@ fn apply_outgoing_progress_inner(
 /// What the poll thread should do with a freshly-probed clipboard text value.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum TextSendDecision {
-    /// Ship it now (stable across two ticks, or a synthetic-paste kick).
+    /// Ship it now (confirmed stable, or a synthetic-paste kick).
     Send,
-    /// New/changing value — hold one tick and re-check next poll.
+    /// New/changing value — wait for the stability deadline.
     Hold,
     /// Already the last value we sent — nothing to do.
     Skip,
@@ -768,7 +849,7 @@ pub(crate) enum TextSendDecision {
 /// Decide whether outbound clipboard text should ship this tick.
 ///
 /// `already_sent` — the value equals our last committed `LastSeen.text`.
-/// `pending` — the hash we held on the *previous* poll tick (debounce state).
+/// `pending` — the held hash, only once its stability deadline has passed.
 /// `kicked` — a synthetic Cmd+V (Whispr Flow) woke us this tick.
 ///
 /// Debounce rationale: copy-on-select terminals (Ghostty
@@ -776,13 +857,13 @@ pub(crate) enum TextSendDecision {
 /// selection-extend while the user drags the mouse. Each intermediate
 /// fragment (`ping`, `-n`, …) has a distinct hash, so without a stability
 /// gate every fragment races onto the wire as its own clipboard sync and
-/// Host pastes whichever landed last. Requiring the value to survive two
-/// consecutive poll ticks drops the transient drag states and ships only the
-/// settled selection. Synthetic Cmd+V bypasses the gate: Whispr writes the
+/// Host pastes whichever landed last. Confirm an isolated copy after 80 ms.
+/// Once a rapid series is observed, require 200 ms of quiet from its last
+/// change. Synthetic Cmd+V bypasses the gate: Whispr writes the
 /// clipboard exactly once and the paste dispatcher's wait-gate needs the
 /// value on the wire immediately, with no extra tick of latency.
 ///
-/// Known limitation (accepted): the debounce opens a ~400 ms window where a
+/// Known limitation (accepted): the debounce opens a short window where a
 /// freshly-copied value is held while a *physical* Cmd+V (which is forwarded
 /// to Host immediately, unlike synthetic paste, with no wait-gate) would land
 /// on Host's previous clipboard. In WireDesk's capture architecture this is
@@ -795,7 +876,7 @@ pub(crate) enum TextSendDecision {
 ///
 /// Known limitation #2 (accepted): for a single clipboard item that carries
 /// BOTH text and an image/file (rich browser/Word selection), the held text
-/// ships one tick AFTER the image/file branches, and since Host commits each
+/// ships AFTER the image/file branches, and since Host commits each
 /// format with `EmptyClipboard` (single-format clipboard), the late text
 /// overwrites the binary content — Host ends up with text instead of the
 /// image. Pure-text (terminal copy-on-select) and pure-image (screenshot)
@@ -819,12 +900,62 @@ pub(crate) fn decide_text_send(
     }
 }
 
+#[derive(Default)]
+struct TextPoll {
+    pending: Option<(u64, Instant)>,
+    last_edit: Option<Instant>,
+    paste_until: Option<Instant>,
+}
+
+impl TextPoll {
+    fn recently_edited(&self, now: Instant) -> bool {
+        self.last_edit
+            .is_some_and(|at| now.duration_since(at) < SELECTION_PAUSE)
+    }
+
+    fn begin_tick(&mut self, now: Instant, changed: bool, enabled: bool, in_flight: &AtomicBool) {
+        if self.paste_until.is_some_and(|at| now >= at) {
+            self.paste_until = None;
+            in_flight.store(false, Ordering::Release);
+        }
+        if !enabled {
+            self.pending = None;
+            self.last_edit = None;
+        } else if changed {
+            // A selection may briefly return to text already on the host or
+            // become empty. Either change extends an ongoing burst, even if
+            // there is nothing to send. Idle self-writes do not start one.
+            if self.recently_edited(now) {
+                self.last_edit = Some(now);
+            }
+            self.pending = None;
+        }
+    }
+
+    fn due(&self, now: Instant) -> bool {
+        self.pending.is_some_and(|(_, at)| now >= at)
+    }
+
+    fn hold(&mut self, hash: u64, now: Instant) {
+        // A backstop read before the deadline must neither confirm nor
+        // postpone an unchanged value.
+        if self.pending.is_some_and(|(previous, _)| hash == previous) {
+            return;
+        }
+        let burst = self.pending.is_some() || self.recently_edited(now);
+        let delay = if burst { SELECTION_PAUSE } else { SINGLE_COPY };
+        self.pending = Some((hash, now + delay));
+        self.last_edit = Some(now);
+    }
+}
+
 /// Process one non-empty text sample after the file-name guard.
 fn poll_text(
     state: &ClipboardState,
-    pending: &mut Option<u64>,
+    poll: &mut TextPoll,
     text: &str,
     kicked: bool,
+    now: Instant,
     in_flight: &AtomicBool,
     tx: &mpsc::Sender<Packet>,
 ) {
@@ -841,14 +972,27 @@ fn poll_text(
             .skip(1)
             .any(|tail| tail.starts_with("#token="))
     }) {
-        *pending = None;
+        poll.pending = None;
         return;
     }
     let hash = hash_text(text);
-    match state.observe_text(hash, pending.take(), kicked) {
-        TextSendDecision::Skip => {}
-        TextSendDecision::Hold => *pending = Some(hash),
+    let confirmed = poll.pending.filter(|(_, at)| now >= *at).map(|(h, _)| h);
+    match state.observe_text(hash, confirmed, kicked) {
+        TextSendDecision::Skip => {
+            // Delayed rendering may replace a pending fragment without
+            // advancing the OS change counter. Count that edit only once.
+            if poll
+                .pending
+                .take()
+                .is_some_and(|(previous, _)| previous != hash)
+                && !kicked
+            {
+                poll.last_edit = Some(now);
+            }
+        }
+        TextSendDecision::Hold => poll.hold(hash, now),
         TextSendDecision::Send => {
+            poll.pending = None;
             if text.len() > MAX_CLIPBOARD_BYTES {
                 log::warn!(
                     "clipboard: skipping push — {} bytes exceeds limit",
@@ -859,6 +1003,9 @@ fn poll_text(
             log::debug!("clipboard: pushing {} bytes to host", text.len());
             in_flight.store(true, Ordering::Release);
             emit_offer_and_chunks(tx, FORMAT_TEXT_UTF8, text.as_bytes());
+            // The synthetic paste dispatcher must not see the flag clear
+            // just because the next generation check is only 40 ms away.
+            poll.paste_until = Some(now + PASTE_HOLD);
         }
     }
 }
@@ -893,8 +1040,7 @@ pub(crate) fn push_sent_file_name(
 /// same Cmd+C, not a genuine independent text copy. See the file/text race
 /// guard in `spawn_poll_thread`.
 ///
-/// On a match, the entry's timestamp is refreshed to `now` (Codex review,
-/// third pass): the poll thread calls this every ~200ms tick, and Finder
+/// On a match, the entry's timestamp is refreshed on each text read. Finder
 /// doesn't retract the lazy text once it resolves — it just sits on the
 /// pasteboard, unchanged, for as long as the user doesn't copy anything
 /// else. A fixed window measured from the original file-send would expire
@@ -954,7 +1100,7 @@ pub(crate) fn recent_file_names_contains(
 /// `poll_kick_rx` lets the keyboard tap wake this thread immediately on
 /// detection of a synthetic Cmd+V (e.g. Whispr Flow paste). Without the
 /// kick, Whispr can fire its Cmd+V while we're mid-`thread::sleep`, miss
-/// the next 500/200 ms tick, and the dispatcher's wait-for-in-flight gate
+/// the next tick, and the dispatcher's wait-for-in-flight gate
 /// never trips for the *current* clipboard write.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_poll_thread(
@@ -1023,7 +1169,7 @@ pub fn spawn_poll_thread(
         // the runtime loop doesn't re-detect the same pre-existing URL as
         // "new" on its first tick (which would re-emit through the outbound
         // file branch despite the stamp racing the OS read).
-        if let Some(path) = clipboard_files::poll_file_url(&mut file_change_count) {
+        if let Some(path) = clipboard_files::poll_file_url(&mut file_change_count, false) {
             match pre_stamp_file_path(&path, MAX_FILE_BYTES) {
                 FilePreStampOutcome::Stamped { name, hash } => {
                     state.set_file(hash);
@@ -1049,10 +1195,8 @@ pub fn spawn_poll_thread(
             }
         }
 
-        // Debounce state for outbound text: the hash we saw last tick but did
-        // not yet ship (waiting to confirm it's stable, not a copy-on-select
-        // drag fragment). See `decide_text_send`.
-        let mut pending_text_hash: Option<u64> = None;
+        let mut schedule = PollSchedule::default();
+        let mut text_poll = TextPoll::default();
 
         // Recently-sent file names with timestamps, owned solely by this
         // thread — see `recent_file_names_contains` for why this can't just
@@ -1061,47 +1205,27 @@ pub fn spawn_poll_thread(
             std::collections::VecDeque::new();
 
         loop {
-            // Sleep up to CLIP_POLL_INTERVAL, but wake immediately if the
-            // keyboard tap signals that a synthetic Cmd+V just fired —
-            // we need to read the freshly-updated clipboard before the
-            // dispatcher's wait-on-in-flight gate has a chance to rely
-            // on stale state. Drain any extra kicks queued during the
-            // active poll cycle so we don't poll twice in a row.
-            // `paste_kicked` means a synthetic Cmd+V paste (Whispr Flow) woke
-            // us — the kick is sent ONLY for real paste events
-            // (`is_synthetic_paste` in keyboard_tap), and it bypasses the text
-            // debounce so the freshly written value reaches the wire this tick
-            // before the paste dispatcher's wait-gate checks it.
-            // A kick that lands between `recv_timeout` returning Timeout and
-            // the drain below must still count — otherwise the drain swallows
-            // it with the flag left false and the Whispr text is held one tick
-            // instead of shipped immediately.
-            let mut paste_kicked = poll_kick_rx.recv_timeout(CLIP_POLL_INTERVAL).is_ok();
-            while poll_kick_rx.try_recv().is_ok() {
-                paste_kicked = true;
-            }
-
-            // Clear the in-flight flag at the start of each tick. By now
-            // the previous text-send (if any) has been drained from
-            // outgoing_tx by writer_thread, written on the wire, and Host
-            // has committed — 500 ms is plenty for typical 50–500 byte
-            // dictation strings (~5 ms wire time at 11 KB/s). The
-            // synthetic-combo dispatcher uses this flag to defer
-            // Whispr-Flow's Cmd+V until the new clipboard reaches Host.
-            outgoing_text_in_flight.store(false, Ordering::Release);
-
-            // Nothing ships before the handshake. With the host machine off
-            // the supervisor reopens the port every 6 s, each teardown
-            // clears the dedup stamps (`ClipboardState::reset`), and the
-            // next tick used to push the whole clipboard into a dead wire
-            // again — thousands of phantom `clipboard.send` lines per day,
-            // plus "chunk dropped (no active offer)" on a host that came
-            // back mid-offer. Detection still runs below so the file
-            // change-counter stays in sync; the HelloAck-time reset
-            // guarantees the current clipboard ships on the first tick
-            // after the link is up.
+            let interval = if link_up.load(Ordering::Acquire) {
+                CHANGE_POLL
+            } else {
+                FULL_POLL
+            };
+            let paste_kicked = wait_for_paste(&poll_kick_rx, interval);
+            let now = Instant::now();
             let link_ready = link_up.load(Ordering::Acquire);
 
+            // Observe generations even while offline or opted out. Otherwise
+            // enabling file sync later could upload a file copied while off.
+            let (changed, file) = schedule.probe_file(
+                now,
+                &mut file_change_count,
+                link_ready && send_files.load(Ordering::Relaxed),
+                clipboard_files::poll_file_url,
+            );
+            let text_enabled = link_ready && send_text.load(Ordering::Relaxed);
+            let images_enabled = link_ready && send_images.load(Ordering::Relaxed);
+            let full = schedule.full_read(now, changed, text_enabled, images_enabled);
+            text_poll.begin_tick(now, changed, text_enabled, &outgoing_text_in_flight);
             // 1) Probe file FIRST, before text. Finder's Cmd+C on a file
             // eventually exposes the filename as plain text on the same
             // pasteboard item, ALONGSIDE the `public.file-url` entry — but
@@ -1127,24 +1251,10 @@ pub fn spawn_poll_thread(
             // — see `recent_file_names_contains`) — and skips any text that
             // matches, regardless of which tick or how long after it surfaces.
             'file: {
-                // Always poll so `file_change_count` tracks the pasteboard
-                // even while the opt-in is OFF. If we skipped the probe when
-                // disabled, the counter would go stale; enabling "Send files"
-                // later would then make the next tick treat an
-                // already-copied file as new and send it WITHOUT a fresh
-                // Cmd+C — leaking a file the user copied while sending was
-                // off, breaking the opt-in privacy guarantee (Codex review).
-                let path = match clipboard_files::poll_file_url(&mut file_change_count) {
-                    Some(p) => p,
-                    None => break 'file,
-                };
-                // Detection done (counter synced) — only SEND when the
-                // "Send files (Mac → Host)" toggle is on. Default off, so a
-                // plain Cmd+C on a file never leaves the Mac.
-                if !send_files.load(Ordering::Relaxed) || !link_ready {
+                let Some(path) = file else { break 'file };
+                if !send_files.load(Ordering::Relaxed) || !link_up.load(Ordering::Acquire) {
                     break 'file;
                 }
-
                 match pack_file_or_warn(&path, MAX_FILE_BYTES) {
                     FilePollOutcome::Ready { name, hash, packed } => {
                         // Dedup against both file and oversize_file slots. The
@@ -1153,7 +1263,10 @@ pub fn spawn_poll_thread(
                         // oversize file with the same content hash (impossible
                         // in practice — content + size both checked — but
                         // defensive) also short-circuits.
-                        if state.get().matches_file_hash(hash) {
+                        if !send_files.load(Ordering::Relaxed)
+                            || !link_up.load(Ordering::Acquire)
+                            || state.get().matches_file_hash(hash)
+                        {
                             break 'file;
                         }
                         // NB: do NOT stamp `state.set_file(hash)` here. The
@@ -1217,7 +1330,7 @@ pub fn spawn_poll_thread(
             // an alternating text/image clipboard (Whispr Flow + a
             // standing screenshot) doesn't loop. Runtime toggle gates
             // the path entirely.
-            if send_text.load(Ordering::Relaxed) && link_ready {
+            if text_enabled && (full || paste_kicked || text_poll.due(now)) {
                 // Probe text. A non-empty value runs the debounce; anything
                 // else (empty clipboard, or an image/file-only clipboard where
                 // `get_text` errs) must DROP any pending debounce hash —
@@ -1225,7 +1338,11 @@ pub fn spawn_poll_thread(
                 // and a later re-copy of the same text would match it and ship
                 // on its first sighting, skipping the stability gate.
                 match locked_get_text(&mut clip) {
-                    Ok(text) if !text.is_empty() => {
+                    Ok(text)
+                        if !text.is_empty()
+                            && send_text.load(Ordering::Relaxed)
+                            && link_up.load(Ordering::Acquire) =>
+                    {
                         // Race guard (see comment above the file probe): a
                         // candidate text value that exactly matches a
                         // recently-sent file's name is Finder's
@@ -1239,26 +1356,23 @@ pub fn spawn_poll_thread(
                         let is_pending_file_name =
                             recent_file_names_contains(&mut sent_file_names, &text, Instant::now());
                         if is_pending_file_name {
-                            pending_text_hash = None;
+                            text_poll.pending = None;
                         } else {
                             poll_text(
                                 &state,
-                                &mut pending_text_hash,
+                                &mut text_poll,
                                 &text,
                                 paste_kicked,
+                                Instant::now(),
                                 &outgoing_text_in_flight,
                                 &outgoing_tx,
                             );
                         }
                     }
                     _ => {
-                        pending_text_hash = None;
+                        text_poll.pending = None;
                     }
                 }
-            } else {
-                // Text sending disabled — drop pending so re-enabling later
-                // doesn't treat a value held before the toggle as "stable".
-                pending_text_hash = None;
             }
 
             // 3) Probe image. Independent dedup slot. Runtime toggle gates.
@@ -1272,7 +1386,7 @@ pub fn spawn_poll_thread(
             // The OS clipboard can carry text + image + file URLs from the
             // same Cmd+C; we don't want a stale image to suppress file sync.
             'image: {
-                if !send_images.load(Ordering::Relaxed) || !link_ready {
+                if !full || !images_enabled {
                     break 'image;
                 }
                 let img = match locked_get_image(&mut clip) {
@@ -1284,7 +1398,7 @@ pub fn spawn_poll_thread(
                 // Short-circuit BEFORE the expensive RGBA→PNG encode for both:
                 // - already-sent images (LastSeen.image),
                 // - already-rejected oversized images (LastSeen.oversize_image).
-                // Otherwise every 500 ms tick re-encodes (~30-150 ms CPU) and
+                // Otherwise every full read re-encodes (~30-150 ms CPU) and
                 // re-emits the toast for the SAME oversize buffer.
                 if state.get().matches_image_hash(hash) {
                     break 'image;
@@ -1298,6 +1412,9 @@ pub fn spawn_poll_thread(
                     }
                 };
 
+                if !send_images.load(Ordering::Relaxed) || !link_up.load(Ordering::Acquire) {
+                    break 'image;
+                }
                 if let Err(e) = check_image_size(png.len(), MAX_IMAGE_BYTES) {
                     log::warn!(
                         "clipboard: image too large ({} bytes, limit {}), skipping",
@@ -1305,7 +1422,7 @@ pub fn spawn_poll_thread(
                         MAX_IMAGE_BYTES
                     );
                     let _ = events_tx.send(TransportEvent::Toast(format_oversize_toast(&e)));
-                    // Stamp the RGBA hash so the next 500 ms tick short-circuits
+                    // Stamp the RGBA hash so the next full read short-circuits
                     // for the same image. A new RGBA (user re-copied) gives a new
                     // hash and re-tries the encode path.
                     state.set_oversize_image(hash);
@@ -1714,23 +1831,13 @@ impl IncomingClipboard {
                 {
                     self.last_committed = Some(CommittedPayload::Text(text.clone()));
                 }
-                // Codex iter3 E3: write the OS clipboard FIRST, then mark
-                // hash as "ours" only on success. If set_text fails, the
-                // OS clipboard still holds the old value — marking the
-                // hash early would cause the next poll to short-circuit
-                // and we'd never re-send the (still-stale) old content.
-                // Leaving last unchanged lets poll detect any real change.
-                let mut wrote_ok = self.clip.is_none(); // no backend → treat as "ours"
                 if let Some(clip) = self.clip.as_mut() {
-                    match locked_set_text(clip, text.clone()) {
-                        Ok(()) => {
-                            log::debug!("clipboard: wrote {} bytes from host", text.len());
-                            wrote_ok = true;
-                        }
+                    let len = text.len();
+                    match locked_set_text(clip, text, &self.state, hash) {
+                        Ok(()) => log::debug!("clipboard: wrote {len} bytes from host"),
                         Err(e) => log::warn!("clipboard: set_text failed: {e}"),
                     }
-                }
-                if wrote_ok {
+                } else {
                     self.state.set_text(hash);
                 }
             }
@@ -1877,24 +1984,17 @@ impl IncomingClipboard {
             });
         }
 
-        // Codex iter3 E3: write OS clipboard FIRST, mark hash on success.
-        // If set_image fails the OS clipboard still holds the old value;
-        // marking early would suppress the next poll from re-detecting the
-        // stale content and we'd loop forever silently.
-        let mut wrote_ok = self.clip.is_none(); // no backend (tests) → ok
         if let Some(clip) = self.clip.as_mut() {
-            match locked_set_image(clip, img) {
+            match locked_set_image(clip, img, &self.state, hash) {
                 Ok(()) => {
                     log::debug!(
                         "clipboard: wrote image from host ({} encoded bytes)",
                         buf.len()
                     );
-                    wrote_ok = true;
                 }
                 Err(e) => log::warn!("clipboard: set_image failed: {e}"),
             }
-        }
-        if wrote_ok {
+        } else {
             self.state.set_image(hash);
         }
     }
@@ -1983,16 +2083,183 @@ mod tests {
     // --- decide_text_send (copy-on-select debounce) ---
 
     #[test]
+    fn quick_checks_keep_full_reads_at_the_idle_rate() {
+        let mut schedule = PollSchedule::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        assert!(schedule.full_read(start, false, true, true));
+        for ms in [40, 80, 120, 160, 199] {
+            assert!(!schedule.full_read(at(ms), false, true, true));
+        }
+        assert!(schedule.full_read(at(200), false, true, true));
+        assert!(schedule.full_read(at(240), true, true, true));
+        assert!(!schedule.full_read(at(280), false, true, true));
+        assert!(schedule.full_read(at(320), false, false, false));
+        assert!(schedule.full_read(at(360), false, true, true));
+    }
+
+    #[test]
+    fn a_late_file_gets_one_retry_without_a_second_generation_change() {
+        let mut schedule = PollSchedule::default();
+        let mut count = 10;
+        let start = Instant::now();
+        let mut probe = |ms, generation, enabled, ready| {
+            schedule.probe_file(
+                start + Duration::from_millis(ms),
+                &mut count,
+                enabled,
+                |n, retry| {
+                    let changed = std::mem::replace(n, generation) != generation;
+                    ((changed || retry) && ready).then(|| PathBuf::from("report.txt"))
+                },
+            )
+        };
+        assert_eq!(probe(0, 11, true, false), (true, None));
+        assert_eq!(probe(40, 11, true, true), (false, None));
+        assert_eq!(
+            probe(80, 11, true, true),
+            (false, Some("report.txt".into()))
+        );
+        assert_eq!(probe(160, 11, true, true), (false, None));
+        // A new generation cancels the previous retry. An unsuccessful
+        // retry must not run again on every tick.
+        assert_eq!(probe(200, 12, true, false), (true, None));
+        assert_eq!(probe(240, 13, true, false), (true, None));
+        assert_eq!(probe(280, 13, true, true), (false, None));
+        assert_eq!(probe(320, 13, true, false), (false, None));
+        assert_eq!(probe(400, 13, true, true), (false, None));
+        // The channel was turned off or disconnected before a retry.
+        assert_eq!(probe(440, 14, true, false), (true, None));
+        assert_eq!(probe(480, 14, false, true), (false, None));
+        assert_eq!(probe(520, 14, true, true), (false, None));
+        assert_eq!(probe(560, 15, false, true), (true, None));
+        assert_eq!(probe(640, 15, true, true), (false, None));
+    }
+
+    #[test]
+    fn changing_selection_restarts_quiet_time_even_if_the_bytes_repeat() {
+        let mut poll = TextPoll::default();
+        let state = ClipboardState::new();
+        let busy = AtomicBool::new(false);
+        let (tx, rx) = mpsc::channel();
+        let start = Instant::now();
+        for (ms, changed, text) in [
+            (0, true, "one"),
+            (40, true, "two"),
+            (80, true, "two"),
+            (120, false, "two"),
+            (160, false, "two"),
+            // A lazy update, with no change to the generation.
+            (280, false, "one\ntwo"),
+            (479, false, "one\ntwo"),
+            (480, false, "one\ntwo"),
+        ] {
+            let now = start + Duration::from_millis(ms);
+            poll.begin_tick(now, changed, true, &busy);
+            poll_text(&state, &mut poll, text, false, now, &busy, &tx);
+            if ms < 480 {
+                assert!(rx.try_recv().is_err(), "premature send at {ms} ms");
+            }
+        }
+        assert!(matches!(
+            rx.try_recv().unwrap().message,
+            Message::ClipOffer { .. }
+        ));
+        assert!(
+            matches!(rx.try_recv().unwrap().message, Message::ClipChunk { data, .. } if data == b"one\ntwo")
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn returning_to_the_previous_copy_keeps_selection_quiet_time() {
+        for generation_changed in [true, false] {
+            let mut poll = TextPoll::default();
+            let state = ClipboardState::new();
+            state.set_text(hash_text("A"));
+            let busy = AtomicBool::new(false);
+            let (tx, rx) = mpsc::channel();
+            let start = Instant::now();
+            for (ms, changed, text) in [
+                (0, true, "B"),
+                (40, generation_changed, "A"), // deduplicated, still part of the selection
+                (200, true, "C"),
+                (280, false, "C"),
+                (399, false, "C"),
+                (400, false, "C"),
+            ] {
+                let now = start + Duration::from_millis(ms);
+                poll.begin_tick(now, changed, true, &busy);
+                poll_text(&state, &mut poll, text, false, now, &busy, &tx);
+                if ms < 400 {
+                    assert!(rx.try_recv().is_err(), "premature send at {ms} ms");
+                }
+            }
+            assert!(matches!(
+                rx.try_recv().unwrap().message,
+                Message::ClipOffer { .. }
+            ));
+            assert!(
+                matches!(rx.try_recv().unwrap().message, Message::ClipChunk { data, .. } if data == b"C")
+            );
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn kick_bypasses_selection_and_preserves_a_full_paste_hold() {
+        let mut poll = TextPoll::default();
+        let state = ClipboardState::new();
+        let busy = AtomicBool::new(false);
+        let (tx, rx) = mpsc::channel();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        poll_text(&state, &mut poll, "typing", false, start, &busy, &tx);
+        assert!(!poll.due(at(79)));
+        assert!(poll.due(at(80)));
+        poll.begin_tick(at(40), true, true, &busy);
+        poll_text(&state, &mut poll, "dictated", true, at(40), &busy, &tx);
+        assert!(poll.pending.is_none());
+        assert_eq!(rx.try_iter().count(), 2);
+        for ms in [80, 120, 160, 200, 239] {
+            poll.begin_tick(at(ms), false, true, &busy);
+            assert!(busy.load(Ordering::Acquire));
+        }
+        poll.begin_tick(at(240), false, true, &busy);
+        assert!(!busy.load(Ordering::Acquire));
+        poll_text(&state, &mut poll, "another", false, at(280), &busy, &tx);
+        poll.begin_tick(at(320), false, false, &busy);
+        assert!(poll.pending.is_none() && poll.last_edit.is_none());
+    }
+
+    #[test]
+    fn coalesces_paste_kicks_and_waits_even_when_the_tap_is_gone() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(()).unwrap();
+        tx.send(()).unwrap();
+        assert!(wait_for_paste(&rx, Duration::ZERO));
+        assert!(!wait_for_paste(&rx, Duration::ZERO));
+        drop(tx);
+        let before = Instant::now();
+        let delay = Duration::from_millis(5);
+        assert!(!wait_for_paste(&rx, delay));
+        assert!(before.elapsed() >= delay);
+    }
+
+    #[test]
     fn recopy_multiline_after_one_line_sends_entire_block_once() {
         let state = ClipboardState::new();
-        let mut pending = None;
+        let mut poll = TextPoll::default();
+        let mut now = Instant::now();
         let (tx, rx) = mpsc::channel();
         let in_flight = AtomicBool::new(false);
         let block = "строка 🚋\r\nвторая строка\n".repeat(300);
         for text in [block.as_str(), "строка 🚋", block.as_str()] {
-            poll_text(&state, &mut pending, text, false, &in_flight, &tx);
+            poll.begin_tick(now, true, true, &in_flight);
+            poll_text(&state, &mut poll, text, false, now, &in_flight, &tx);
             assert!(rx.try_recv().is_err(), "wait for a stable selection");
-            poll_text(&state, &mut pending, text, false, &in_flight, &tx);
+            now += SINGLE_COPY;
+            poll_text(&state, &mut poll, text, false, now, &in_flight, &tx);
             let offer = rx.try_recv().expect("stable selection must reach the host");
             assert!(matches!(offer.message, Message::ClipOffer {
                 format: FORMAT_TEXT_UTF8, total_len
@@ -2001,8 +2268,9 @@ mod tests {
                 assert!(matches!(rx.try_recv().unwrap().message,
                     Message::ClipChunk { index, data } if index as usize == i && data == chunk));
             }
-            poll_text(&state, &mut pending, text, false, &in_flight, &tx);
+            poll_text(&state, &mut poll, text, false, now, &in_flight, &tx);
             assert!(rx.try_recv().is_err(), "no extra packets");
+            now += SELECTION_PAUSE;
         }
     }
 
@@ -2353,7 +2621,11 @@ mod tests {
     fn viewer_link_never_leaves_client_after_reset() {
         let state = ClipboardState::new();
         let (tx, rx) = mpsc::channel();
-        let mut pending = Some(42);
+        let now = Instant::now();
+        let mut poll = TextPoll {
+            pending: Some((42, now)),
+            ..Default::default()
+        };
         let busy = AtomicBool::new(false);
         for url in [
             wiredesk_browser_cli::VIEWER_URL,
@@ -2363,16 +2635,17 @@ mod tests {
             state.set_text(hash_text(&link));
             state.reset();
             for kick in [false, false, true] {
-                poll_text(&state, &mut pending, &link, kick, &busy, &tx);
-                assert_eq!(pending, None);
+                poll_text(&state, &mut poll, &link, kick, now, &busy, &tx);
+                assert_eq!(poll.pending, None);
                 assert!(rx.try_recv().is_err());
             }
         }
         poll_text(
             &state,
-            &mut pending,
+            &mut poll,
             wiredesk_browser_cli::VIEWER_URL,
             true,
+            now,
             &busy,
             &tx,
         );

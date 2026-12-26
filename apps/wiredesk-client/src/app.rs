@@ -56,6 +56,30 @@ fn transport_label(cfg: &ClientConfig) -> String {
     }
 }
 
+/// Labels belong to the transport factory created at launch. Settings can
+/// already contain a different, unapplied peer or port during a reconnect.
+struct TransportLabels {
+    primary: String,
+    serial: String,
+}
+
+impl TransportLabels {
+    fn new(cfg: &ClientConfig) -> Self {
+        Self {
+            primary: transport_label(cfg),
+            serial: format!("Serial: {}", cfg.port),
+        }
+    }
+
+    fn current(&self, using_serial: bool) -> &str {
+        if using_serial {
+            &self.serial
+        } else {
+            &self.primary
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
 pub enum ConnectionState {
@@ -96,6 +120,7 @@ fn reconnect_state(ever_connected: bool) -> ConnectionState {
 #[allow(dead_code)]
 pub enum TransportEvent {
     Connected {
+        using_serial: bool,
         host_name: String,
         screen_w: u16,
         screen_h: u16,
@@ -327,7 +352,8 @@ pub struct WireDeskApp {
     screen_h: u16,
     clipboard_text: String,
     status_msg: String,
-    runtime_transport_label: String, // independent of unsaved Settings edits
+    transport_labels: TransportLabels,
+    using_serial: bool,
     events_rx: Option<mpsc::Receiver<TransportEvent>>,
     outgoing_tx: mpsc::Sender<Packet>,
     tap_events_rx: Option<mpsc::Receiver<TapEvent>>,
@@ -685,7 +711,7 @@ impl WireDeskApp {
         incoming_cancel: Arc<AtomicBool>,
         current_outgoing_label: Arc<std::sync::Mutex<String>>,
     ) -> Self {
-        let runtime_transport_label = transport_label(&initial_config);
+        let transport_labels = TransportLabels::new(&initial_config);
         let runtime_preferred_monitor = initial_config.preferred_monitor.clone();
         let initial_w = initial_config.width;
         let initial_h = initial_config.height;
@@ -700,7 +726,8 @@ impl WireDeskApp {
             screen_h: initial_h,
             clipboard_text: String::new(),
             status_msg: "ready".into(),
-            runtime_transport_label,
+            transport_labels,
+            using_serial: false,
             events_rx: Some(events_rx),
             outgoing_tx,
             tap_events_rx: Some(tap_events_rx),
@@ -2245,6 +2272,26 @@ impl WireDeskApp {
     }
 }
 
+impl WireDeskApp {
+    fn repaint_interval(&self, focused: Option<bool>, desktop_active: bool) -> Duration {
+        if self.capturing
+            || desktop_active
+            || self.fullscreen
+            || self.fullscreen_cmd_at.is_some()
+            || self.pending_position_restore.is_some()
+        {
+            return Duration::from_millis(16);
+        }
+        // egui 0.31 subtracts one predicted frame (~17 ms) from the delay.
+        // A 16 ms idle timer therefore continuously redraws a static window.
+        Duration::from_millis(match focused {
+            Some(false) => 100,
+            Some(true) => 50,
+            None => 16,
+        })
+    }
+}
+
 impl eframe::App for WireDeskApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let capturing_at_start = self.capturing;
@@ -2259,11 +2306,13 @@ impl eframe::App for WireDeskApp {
         for event in pending {
             match event {
                 TransportEvent::Connected {
+                    using_serial,
                     host_name,
                     screen_w,
                     screen_h,
                 } => {
                     self.state = ConnectionState::Connected;
+                    self.using_serial = using_serial;
                     self.ever_connected = true;
                     self.host_name = host_name;
                     self.screen_w = screen_w;
@@ -2284,6 +2333,7 @@ impl eframe::App for WireDeskApp {
                         self.desktop_capture_pending = false;
                     }
                     self.state = ConnectionState::Disconnected;
+                    self.using_serial = false;
                     self.capturing = false;
                     self.status_msg = format!("disconnected: {reason}");
                     // Drop any in-flight clipboard progress — the wire is
@@ -2354,6 +2404,7 @@ impl eframe::App for WireDeskApp {
         // the tap so Mac shortcuts (Cmd+V to paste etc.) work normally on
         // the Mac side. Resumes when window gets focus back.
         self.sync_tap_to_focus(ctx);
+        let capture_at_focus_sync = self.capturing;
         self.sync_fullscreen_level(ctx);
         self.sync_fullscreen_state(ctx);
         #[cfg(target_os = "macos")]
@@ -2482,7 +2533,7 @@ impl eframe::App for WireDeskApp {
                         ui.label(status_text);
                     });
 
-                    ui.label(&self.runtime_transport_label);
+                    ui.label(self.transport_labels.current(self.using_serial));
 
                     // Clipboard progress line — only renders when a transfer is
                     // active. Outgoing and incoming are both possible at the same
@@ -2693,6 +2744,12 @@ impl eframe::App for WireDeskApp {
                 self.reconcile_desktop_capture(size.is_some());
             }
         }
+        // Hotkeys, fullscreen and the capture button can change the intent
+        // later in this frame. In particular, never wait for an idle repaint
+        // to release the system keyboard hook.
+        if self.capturing != capture_at_focus_sync {
+            self.sync_tap_to_focus(ctx);
+        }
         if self.capturing
             && self.state == ConnectionState::Connected
             && (!desktop_enabled || capturing_at_start)
@@ -2765,8 +2822,12 @@ impl eframe::App for WireDeskApp {
             }
         }
 
-        // Request repaint to keep event loop alive
-        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        // Input and link transitions wake the window independently. Only the
+        // idle fallback timer (progress counters, permissions) can slow down.
+        #[cfg(target_os = "macos")]
+        let desktop_enabled = desktop_enabled || self.desktop_capture_pending;
+        let focused = ctx.input(|i| i.viewport().focused);
+        ctx.request_repaint_after(self.repaint_interval(focused, desktop_enabled));
     }
 
     /// Last chance to persist the window rectangle: a move followed straight
@@ -2791,17 +2852,13 @@ impl eframe::App for WireDeskApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::keyboard_tap;
 
     fn make_app() -> WireDeskApp {
         let (out_tx, _out_rx) = mpsc::channel();
         let (_ev_tx, ev_rx) = mpsc::channel();
-        let (tap_tx, tap_rx) = mpsc::channel();
+        let (_tap_tx, tap_rx) = mpsc::channel();
         let swap_flag = Arc::new(AtomicBool::new(false));
-        let (synth_tx, _synth_rx) = mpsc::channel();
-        let (kick_tx, _kick_rx) = mpsc::channel();
-        let tap_handle =
-            keyboard_tap::start(out_tx.clone(), tap_tx, swap_flag.clone(), synth_tx, kick_tx);
+        let tap_handle = TapHandle::for_test(out_tx.clone(), swap_flag.clone());
         let outgoing_cancel = Arc::new(AtomicBool::new(false));
         let incoming_cancel = Arc::new(AtomicBool::new(false));
         let cfg = ClientConfig {
@@ -2861,13 +2918,107 @@ mod tests {
     #[test]
     fn capture_hint_and_transport_status_match_the_running_client() {
         let mut app = make_app();
-        let original = app.runtime_transport_label.clone();
+        let original = app.transport_labels.current(app.using_serial).to_owned();
         app.pending_config.transport = "rfcomm".into();
-        assert_eq!(app.runtime_transport_label, original);
+        assert_eq!(app.transport_labels.current(app.using_serial), original);
         assert_ne!(transport_label(&app.pending_config), original);
         app.toggle_capture();
         let shortcut = if cfg!(windows) { "Ctrl+Esc" } else { "Cmd+Esc" };
         assert!(app.status_msg.contains(shortcut));
+    }
+
+    #[test]
+    fn serial_fallback_and_reconnect_use_the_ports_and_peers_from_startup() {
+        for transport in ["rfcomm", "bluetooth"] {
+            let mut cfg = ClientConfig {
+                transport: transport.into(),
+                port: "COM7".into(),
+                ..ClientConfig::default()
+            };
+            let labels = TransportLabels::new(&cfg);
+            let original = transport_label(&cfg);
+            cfg.port = "COM8".into();
+            cfg.transport = "serial".into();
+            assert_eq!(labels.current(false), original);
+            assert_eq!(labels.current(true), "Serial: COM7");
+            assert_ne!(labels.current(true), transport_label(&cfg));
+            assert_eq!(labels.current(false), original);
+        }
+    }
+
+    #[test]
+    fn release_hotkey_switches_hook_to_passive_in_the_same_frame() {
+        let mut app = make_app();
+        let (tx, rx) = mpsc::channel();
+        app.tap_events_rx = Some(rx);
+        app.capturing = true;
+        app.state = ConnectionState::Connected;
+        app.tap_handle.as_ref().unwrap().enable();
+        app.dock_icon_apply_count = 4;
+        app.offscreen_check = None;
+        app.permission_granted = false; // no native settings UI in this headless frame
+        tx.send(TapEvent::ReleaseCapture).unwrap();
+        let ctx = egui::Context::default();
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut input = egui::RawInput::default();
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .focused = Some(true);
+        let _ = ctx.run(input, |ctx| {
+            eframe::App::update(&mut app, ctx, &mut frame);
+            assert!(!app.capturing);
+            let tap = app.tap_handle.as_ref().unwrap();
+            assert!(!tap.is_enabled());
+            assert!(tap.is_passive());
+        });
+    }
+
+    #[test]
+    fn static_window_leaves_a_nonzero_pause_after_egui_frame_prediction() {
+        let app = make_app();
+        for focused in [true, false] {
+            let ctx = egui::Context::default();
+            let mut delay = Duration::ZERO;
+            // egui deliberately repaints the first frames immediately.
+            for _ in 0..5 {
+                let output = ctx.run(egui::RawInput::default(), |ctx| {
+                    ctx.request_repaint_after(app.repaint_interval(Some(focused), false));
+                });
+                delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            }
+            assert!(
+                delay > Duration::ZERO,
+                "continuous repaint, focused={focused}"
+            );
+            assert!(delay <= Duration::from_millis(100));
+        }
+    }
+
+    #[test]
+    fn only_windows_without_capture_or_desktop_work_can_slow_down() {
+        let mut app = make_app();
+        let fast = Duration::from_millis(16);
+        assert_eq!(app.repaint_interval(None, false), fast);
+        assert_eq!(
+            app.repaint_interval(Some(true), false),
+            Duration::from_millis(50)
+        );
+        assert_eq!(
+            app.repaint_interval(Some(false), false),
+            Duration::from_millis(100)
+        );
+        assert_eq!(app.repaint_interval(Some(false), true), fast);
+        app.capturing = true;
+        assert_eq!(app.repaint_interval(Some(true), false), fast);
+        assert_eq!(app.repaint_interval(Some(false), false), fast);
+        app.capturing = false;
+        app.fullscreen_cmd_at = Some(Instant::now());
+        assert_eq!(app.repaint_interval(Some(false), false), fast);
+        app.fullscreen_cmd_at = None;
+        app.fullscreen = true;
+        assert_eq!(app.repaint_interval(Some(false), false), fast);
     }
 
     #[cfg(target_os = "macos")]

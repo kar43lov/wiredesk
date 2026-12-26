@@ -101,7 +101,8 @@ Logs tee to `/tmp/wiredesk-mac.log` for retrospective analysis.
 - **Значок в macOS menu bar**: `assets/menubar-icon.png` (36 px = 18 pt @2x), вшит в клиент через `include_bytes!` и ставится как **template**-изображение — AppKit сам красит его чёрным на светлой полосе и белым на тёмной. Рисуется `swift scripts/generate-menubar-icon.swift` из той же геометрии, что и app-иконка, но без подложки и с чуть уменьшенным курсором: в одноцветном силуэте он иначе слипается с рамкой монитора. До 2026-09-04 на этом месте была буква «W».
 - **Info.plist**: `dev.kar43lov.wiredesk`, `LSUIElement=false`, `NSHighResolutionCapable=true`. Gatekeeper при первом запуске — правый-клик → Open
 - Source-иконка можно перерисовать через `swift scripts/generate-icon.swift` (Swift+AppKit, без ImageMagick)
-- **Logs**: `~/Library/Application Support/WireDesk/client.log.YYYY-MM-DD` через `tracing-appender::rolling::daily` (зеркалит host pattern). Dual-sink: file + stderr. `RUST_LOG=debug` фильтр работает (env-filter wired up). Panics + legacy `log::*` macros через `tracing-log::LogTracer`.
+- Клиент пишет журнал в `~/Library/Application Support/WireDesk/client.log.YYYY-MM-DD` и в стандартный поток ошибок. Для подробной диагностики при запуске можно задать `RUST_LOG=debug`.
+- В журнале `wd --exec` остаются размер команды в байтах, режим SSH, признак сжатия, таймаут и результат. Команда, имя SSH-цели и вывод оболочки в новые записи не попадают. Старые журналы могут содержать начало команд. При длине команды свыше 4 КиБ хост может создать временный скрипт PowerShell. Учитывайте также историю локального терминала и избегайте секретов в тексте команд.
 
 ### Прямой запуск бинарей (dev)
 

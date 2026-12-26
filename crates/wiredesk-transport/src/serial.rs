@@ -146,6 +146,7 @@ fn read_frame<R: Read + ?Sized>(
         if read_buf.len() > MAX_FRAME_SIZE {
             // Discard and skip to next delimiter
             read_buf.clear();
+            *partial_timeouts = 0;
             loop {
                 match inbox.next(port) {
                     Ok(Some(0x00)) => break,
@@ -160,9 +161,12 @@ fn read_frame<R: Read + ?Sized>(
     }
 
     *partial_timeouts = 0;
-    let raw =
-        cobs::decode(read_buf).map_err(|e| WireDeskError::Protocol(format!("COBS decode: {e}")))?;
+    let decoded = cobs::decode(read_buf);
+    // The delimiter consumed this frame, even if it is corrupt. Keeping it
+    // would prefix every subsequent frame with the same invalid bytes and
+    // turn one decode error into a disconnect. Leave the inbox tail alone.
     read_buf.clear();
+    let raw = decoded.map_err(|e| WireDeskError::Protocol(format!("COBS decode: {e}")))?;
     Packet::from_bytes(&raw)
 }
 
@@ -403,6 +407,42 @@ mod tests {
     }
 
     #[test]
+    fn a_bad_cobs_block_does_not_poison_later_frames() {
+        use wiredesk_protocol::message::Message;
+        for block in [1, READ_BLOCK] {
+            for bad_count in [1, 10] {
+                // The code byte promises four bytes, but only two arrive.
+                let mut wire = [5u8, 1, 2, 0].repeat(bad_count);
+                wire.extend(frame_of(Message::Heartbeat));
+                wire.extend(frame_of(Message::Disconnect));
+                let mut src = CountingReader::new(wire, block);
+                let mut inbox = ByteSource::default();
+                // Just like SerialTransport::recv, reuse *all* the reader state.
+                let mut buf = Vec::new();
+                let mut timeouts = 0;
+                let mut recv = || read_frame(&mut src, &mut inbox, &mut buf, &mut timeouts);
+                for _ in 0..bad_count {
+                    let err = recv().expect_err("truncated COBS block");
+                    assert!(
+                        matches!(err, WireDeskError::Protocol(ref s) if s.starts_with("COBS decode"))
+                    );
+                }
+                assert!(matches!(
+                    recv().expect("after bad block").message,
+                    Message::Heartbeat
+                ));
+                assert!(matches!(
+                    recv().expect("following frame").message,
+                    Message::Disconnect
+                ));
+                if block == READ_BLOCK {
+                    assert_eq!(src.reads, 1);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn an_oversize_frame_is_reported_and_the_reader_resyncs() {
         use wiredesk_protocol::message::Message;
         // Garbage with no delimiter, past the frame limit, then a real frame.
@@ -411,12 +451,15 @@ mod tests {
         let mut src = CountingReader::new(wire, READ_BLOCK);
         let mut inbox = ByteSource::default();
 
-        let err = read_one(&mut src, &mut inbox).expect_err("oversize");
+        let mut buf = Vec::new();
+        let mut timeouts = MAX_PARTIAL_TIMEOUTS;
+        let err = read_frame(&mut src, &mut inbox, &mut buf, &mut timeouts).expect_err("oversize");
         assert!(err.to_string().contains("frame too large"), "err: {err}");
+        assert_eq!(timeouts, 0);
         // Resync consumed the junk up to the next delimiter, so the frame
         // that followed it still decodes.
         assert!(matches!(
-            read_one(&mut src, &mut inbox)
+            read_frame(&mut src, &mut inbox, &mut buf, &mut timeouts)
                 .expect("frame after resync")
                 .message,
             Message::Heartbeat

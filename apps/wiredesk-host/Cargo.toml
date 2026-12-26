@@ -35,5 +35,4 @@ winresource = "0.1"
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true }
 native-windows-gui = "1"
-native-windows-derive = "1"
 portable-pty = "0.9"

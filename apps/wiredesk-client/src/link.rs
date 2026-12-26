@@ -80,6 +80,8 @@ pub type SharedHostInfo = Arc<std::sync::Mutex<Option<HostInfo>>>;
 /// also keeps `spawn_link` from tripping `clippy::too_many_arguments`.
 #[derive(Clone)]
 pub struct LinkContext {
+    /// The supervisor starts before eframe creates its first window.
+    pub ui: Arc<std::sync::OnceLock<eframe::egui::Context>>,
     pub client_name: String,
     pub clipboard_state: clipboard::ClipboardState,
     pub outgoing_progress: Arc<AtomicU64>,
@@ -108,6 +110,17 @@ pub struct LinkContext {
     /// clears it (`None`) on every exit path; the supervisor also clears it
     /// at teardown. The interactive relay reads it to synth a `HelloAck`.
     pub host_info: SharedHostInfo,
+}
+
+impl LinkContext {
+    /// A disconnect must wake the UI to request a reopen, even while the
+    /// window is in the background. Heartbeats and bulk traffic need no wake.
+    fn notify_link(&self, tx: &Sender<TransportEvent>, event: TransportEvent) {
+        let _ = tx.send(event);
+        if let Some(ui) = self.ui.get() {
+            ui.request_repaint();
+        }
+    }
 }
 
 /// Join handles for one reader/writer pair. The writer's handle resolves to
@@ -230,7 +243,7 @@ pub fn spawn_supervisor(
             let mut attempt: u32 = 0;
             let reader_t = loop {
                 attempt = attempt.saturating_add(1);
-                let _ = events_tx.send(TransportEvent::Reconnecting { attempt });
+                ctx.notify_link(&events_tx, TransportEvent::Reconnecting { attempt });
                 // A failed open (attempt > 1) always earns a line; a clean
                 // reopen after a silent cycle follows the throttle.
                 if attempt > 1 || silent_cycle_is_loud(SILENT_CYCLES.load(Ordering::Relaxed)) {
@@ -251,7 +264,10 @@ pub fn spawn_supervisor(
                 Ok(w) => w,
                 Err(e) => {
                     log::error!("try_clone failed after reopen: {e}");
-                    let _ = events_tx.send(TransportEvent::Disconnected(format!("try_clone: {e}")));
+                    ctx.notify_link(
+                        &events_tx,
+                        TransportEvent::Disconnected(format!("try_clone: {e}")),
+                    );
                     // Keep the receiver for the next request and wait.
                     outgoing_rx = Some(rx);
                     continue;
@@ -315,7 +331,7 @@ fn writer_thread(
     )) {
         log::error!("failed to send HELLO: {e}");
         ctx.link_up.store(false, Ordering::Release);
-        let _ = events_tx.send(TransportEvent::Disconnected(e.to_string()));
+        ctx.notify_link(&events_tx, TransportEvent::Disconnected(e.to_string()));
         return outgoing_rx;
     }
 
@@ -387,7 +403,7 @@ fn writer_thread(
                     // supervisor teardown to clear the flag leaves a window
                     // where wd --exec queues onto a dead writer's channel.
                     ctx.link_up.store(false, Ordering::Release);
-                    let _ = events_tx.send(TransportEvent::Disconnected(e.to_string()));
+                    ctx.notify_link(&events_tx, TransportEvent::Disconnected(e.to_string()));
                     return outgoing_rx;
                 }
                 // Update progress AFTER send returns — atomic reflects bytes
@@ -443,7 +459,7 @@ fn writer_thread(
             if let Err(e) = transport.send(&Packet::new(tick, 0)) {
                 log::error!("heartbeat send error: {e}");
                 ctx.link_up.store(false, Ordering::Release);
-                let _ = events_tx.send(TransportEvent::Disconnected(e.to_string()));
+                ctx.notify_link(&events_tx, TransportEvent::Disconnected(e.to_string()));
                 return outgoing_rx;
             }
             last_heartbeat = Instant::now();
@@ -697,11 +713,15 @@ fn reader_loop(
                         // Handshake complete — the link is now usable; open
                         // the IPC gate (see LinkContext::link_up).
                         ctx.link_up.store(true, Ordering::Release);
-                        let _ = events_tx.send(TransportEvent::Connected {
-                            host_name,
-                            screen_w,
-                            screen_h,
-                        });
+                        ctx.notify_link(
+                            &events_tx,
+                            TransportEvent::Connected {
+                                using_serial: transport.name() == "serial",
+                                host_name,
+                                screen_w,
+                                screen_h,
+                            },
+                        );
                     }
                     Message::Heartbeat => {
                         let _ = events_tx.send(TransportEvent::Heartbeat);
@@ -813,7 +833,7 @@ fn reader_loop(
                         );
                     }
                     Message::Error { code, msg } => {
-                        log::warn!("error from host: code={code} msg={msg}");
+                        log::warn!("error from host: code={code} msg_bytes={}", msg.len());
                         // By code, not by text: which consumer an error belongs
                         // to is protocol, and matching on the wording would
                         // break the moment someone rephrased a message.
@@ -837,12 +857,14 @@ fn reader_loop(
                     Message::Disconnect => {
                         log::info!("host disconnected");
                         reset_session_state(&mut incoming_clip);
-                        let _ = events_tx
-                            .send(TransportEvent::Disconnected("host disconnected".into()));
+                        ctx.notify_link(
+                            &events_tx,
+                            TransportEvent::Disconnected("host disconnected".into()),
+                        );
                         return;
                     }
                     other => {
-                        log::debug!("ignored message: {other:?}");
+                        log::debug!("ignored message: {:?}", other.msg_type());
                     }
                 }
             }
@@ -880,9 +902,10 @@ fn reader_loop(
                         }
                     }
                     reset_session_state(&mut incoming_clip);
-                    let _ = events_tx.send(TransportEvent::Disconnected(
-                        "host link lost — no heartbeat".into(),
-                    ));
+                    ctx.notify_link(
+                        &events_tx,
+                        TransportEvent::Disconnected("host link lost — no heartbeat".into()),
+                    );
                     return;
                 }
                 continue;
@@ -894,9 +917,10 @@ fn reader_loop(
                         storm.count()
                     );
                     reset_session_state(&mut incoming_clip);
-                    let _ = events_tx.send(TransportEvent::Disconnected(
-                        "frame-error storm — reopening port".into(),
-                    ));
+                    ctx.notify_link(
+                        &events_tx,
+                        TransportEvent::Disconnected("frame-error storm — reopening port".into()),
+                    );
                     return;
                 }
                 log::warn!("dropping bad frame: {msg}");
@@ -905,7 +929,7 @@ fn reader_loop(
             Err(e) => {
                 log::error!("transport error: {e}");
                 reset_session_state(&mut incoming_clip);
-                let _ = events_tx.send(TransportEvent::Disconnected(e.to_string()));
+                ctx.notify_link(&events_tx, TransportEvent::Disconnected(e.to_string()));
                 return;
             }
         }
@@ -980,7 +1004,11 @@ mod tests {
             true
         }
         fn name(&self) -> &'static str {
-            "scripted"
+            if self.buffers_sends {
+                "rfcomm-client"
+            } else {
+                "serial"
+            }
         }
         fn buffers_sends(&self) -> bool {
             self.buffers_sends
@@ -997,6 +1025,7 @@ mod tests {
     fn test_ctx() -> (LinkContext, Receiver<Packet>) {
         let (tx, rx) = mpsc::channel();
         let ctx = LinkContext {
+            ui: Arc::default(),
             client_name: "test".into(),
             clipboard_state: clipboard::ClipboardState::new(),
             outgoing_progress: Arc::new(AtomicU64::new(0)),
@@ -1681,6 +1710,31 @@ mod tests {
     }
 
     #[test]
+    fn handshake_reports_the_transport_that_actually_opened() {
+        for expected_serial in [true, false] {
+            let (ctx, _outgoing) = test_ctx();
+            let (tx, rx) = mpsc::channel();
+            let transport =
+                ScriptedTransport::new(vec![Step::Valid(hello_ack()), Step::Fatal], true);
+            let transport = if expected_serial {
+                transport
+            } else {
+                transport.buffering()
+            };
+            reader_thread(
+                Box::new(transport),
+                tx,
+                Arc::new(AtomicBool::new(false)),
+                ctx,
+            );
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(TransportEvent::Connected { using_serial, .. }) if using_serial == expected_serial
+            ));
+        }
+    }
+
+    #[test]
     fn reader_caches_host_info_on_hello_ack() {
         // The interactive relay synths its `HelloAck` from this cache, so the
         // reader must populate it (host_name/geometry from the handshake) the
@@ -1788,6 +1842,38 @@ mod tests {
         shutdown.store(true, Ordering::Release);
         handle.join().unwrap();
         drop(events_rx);
+    }
+
+    #[test]
+    fn error_and_unexpected_frame_logs_exclude_payloads() {
+        let (ctx, _rx) = test_ctx();
+        let (events_tx, _events) = mpsc::channel();
+        let script = vec![
+            Step::Valid(Packet::new(
+                Message::Error {
+                    code: ERR_SHELL_SPAWN,
+                    msg: "PRIVATE_ERROR".into(),
+                },
+                1,
+            )),
+            Step::Valid(Packet::new(
+                Message::ShellOpen {
+                    shell: "PRIVATE_CMD".into(),
+                },
+                2,
+            )),
+            Step::Valid(Packet::new(Message::Disconnect, 3)),
+        ];
+        let logs = crate::test_trace::capture(|| {
+            reader_thread(
+                Box::new(ScriptedTransport::new(script, true)),
+                events_tx,
+                Arc::new(AtomicBool::new(false)),
+                ctx,
+            );
+        });
+        assert!(logs.contains("error from host") && logs.contains("ignored message: ShellOpen"));
+        assert!(!logs.contains("PRIVATE_"));
     }
 
     #[test]
