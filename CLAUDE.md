@@ -43,7 +43,7 @@ rustup update stable    # 11.09.2026 локально был 1.94, CI 1.98 → �
 
 Полные формулировки с причинами — `docs/known-limitations.md`.
 
-- Канал не аутентифицирован и не шифрован ни на одном транспорте; для BLE это реальная дыра (GATT `Plain`,…
+- В протоколе нет собственной аутентификации. BLE и RFCOMM по умолчанию требуют шифрования Bluetooth. Для serial важен контроль физического доступа к кабелю.
 - Ctrl+Alt+Del через SendInput не сработает на Windows (защищено ядром, нужен SAS API в SYSTEM-сервисе или…
 - macOS Secure Input — поля паролей в любом приложении на Mac отключают CGEventTap системно
 - Accessibility permission требуется и привязана к binary

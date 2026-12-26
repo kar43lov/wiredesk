@@ -13,6 +13,49 @@ use crate::keyboard_tap::{self, TapEvent, TapHandle};
 use crate::mac_window;
 use crate::monitor;
 
+const HOTKEY_MODIFIER: &str = if cfg!(windows) { "Ctrl" } else { "Cmd" };
+
+fn visible_serial_port(name: &str, windows: bool) -> bool {
+    // macOS lists a dial-in /dev/tty.* alias for the call-out device.
+    // Windows already supplies the port names to open, including COM10+.
+    windows || name.starts_with("/dev/cu.")
+}
+
+fn transport_choices(windows: bool) -> &'static [(&'static str, &'static str)] {
+    const SERIAL: (&str, &str) = ("serial", "USB-Serial");
+    const BLE: (&str, &str) = ("bluetooth", "Bluetooth LE");
+    const RFCOMM: (&str, &str) = ("rfcomm", "Bluetooth Classic (RFCOMM)");
+    if windows {
+        &[SERIAL, RFCOMM]
+    } else {
+        &[SERIAL, BLE, RFCOMM]
+    }
+}
+
+fn transport_label(cfg: &ClientConfig) -> String {
+    match cfg.transport.as_str() {
+        "bluetooth" => {
+            let peer = &cfg.bluetooth.peer_name;
+            format!(
+                "Bluetooth: {}",
+                if peer.is_empty() { "(any host)" } else { peer }
+            )
+        }
+        "rfcomm" => {
+            let peer = &cfg.rfcomm.peer_address;
+            format!(
+                "Bluetooth Classic: {}",
+                if peer.is_empty() {
+                    "(any paired host)"
+                } else {
+                    peer
+                }
+            )
+        }
+        _ => format!("Serial: {}", cfg.port),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
 pub enum ConnectionState {
@@ -189,13 +232,76 @@ fn window_is_offscreen(rect: egui::Rect, monitors: &[monitor::MonitorInfo]) -> b
     })
 }
 
-/// True when `sampled` is far enough from what's on disk to be worth a
-/// write. `None` on disk (nothing persisted yet) always counts as changed.
-fn geometry_changed(
-    persisted: Option<(f32, f32, f32, f32)>,
-    sampled: (f32, f32, f32, f32),
-) -> bool {
-    match persisted {
+type WindowGeometry = (f32, f32, f32, f32);
+
+#[derive(Default)]
+struct GeometryTracker {
+    settled: Option<WindowGeometry>,
+    pending: Option<(WindowGeometry, Instant)>,
+}
+
+impl GeometryTracker {
+    /// Fullscreen can end without a snapshot of the pre-fullscreen frame.
+    fn restore_target(&self) -> Option<(egui::Pos2, egui::Vec2)> {
+        self.settled
+            .map(|(x, y, w, h)| (egui::pos2(x, y), egui::vec2(w, h)))
+    }
+
+    /// Delay until the pending move can be written. A nudge followed by
+    /// a return to the original position cancels the write entirely.
+    fn observe(&mut self, sampled: WindowGeometry, now: Instant) -> Option<Duration> {
+        if !geometry_changed(self.settled, sampled) {
+            self.pending = None;
+            return None;
+        }
+        if let Some((prev, since)) = self.pending {
+            if !geometry_changed(Some(prev), sampled) {
+                return Some(GEOMETRY_SETTLE.saturating_sub(now.duration_since(since)));
+            }
+        }
+        self.pending = Some((sampled, now));
+        Some(GEOMETRY_SETTLE)
+    }
+
+    /// Record the last stable position in memory even if the disk write
+    /// fails. Otherwise the same frame keeps retrying every 800 ms. A new
+    /// move or an explicit Save can retry with the current coordinates.
+    fn take_pending(&mut self, edits: &mut ClientConfig) -> Option<WindowGeometry> {
+        let (geom, _) = self.pending.take()?;
+        self.settled = Some(geom);
+        let (x, y, w, h) = geom;
+        edits.set_window_geometry(x, y, w, h);
+        Some(geom)
+    }
+
+    fn reset_settings(&mut self, edits: &mut ClientConfig) {
+        // Reset supersedes an earlier drag. Remember the current frame so
+        // the next repaint won't write the discarded coordinates back.
+        if let Some((geom, _)) = self.pending.take() {
+            self.settled = Some(geom);
+        }
+        *edits = ClientConfig::default();
+    }
+
+    fn flush(
+        &mut self,
+        edits: &mut ClientConfig,
+        save: impl FnOnce(f32, f32, f32, f32) -> std::io::Result<()>,
+    ) {
+        let Some((x, y, w, h)) = self.take_pending(edits) else {
+            return;
+        };
+        // Auto-save only the coordinates. Never commit unsaved Settings.
+        match save(x, y, w, h) {
+            Ok(()) => log::debug!("window geometry saved: {w}x{h} at {x},{y}"),
+            Err(e) => log::warn!("could not save window geometry: {e}"),
+        }
+    }
+}
+
+/// Ignore sub-pixel jitter when comparing two positions.
+fn geometry_changed(previous: Option<WindowGeometry>, sampled: WindowGeometry) -> bool {
+    match previous {
         None => true,
         Some(prev) => {
             (prev.0 - sampled.0).abs() > GEOMETRY_EPSILON
@@ -221,7 +327,7 @@ pub struct WireDeskApp {
     screen_h: u16,
     clipboard_text: String,
     status_msg: String,
-    runtime_serial_port: String, // what the running process actually opened
+    runtime_transport_label: String, // independent of unsaved Settings edits
     events_rx: Option<mpsc::Receiver<TransportEvent>>,
     outgoing_tx: mpsc::Sender<Packet>,
     tap_events_rx: Option<mpsc::Receiver<TapEvent>>,
@@ -295,16 +401,8 @@ pub struct WireDeskApp {
     /// doesn't mistake the frame or two before winit catches up for the user
     /// having toggled fullscreen behind our back.
     fullscreen_cmd_at: Option<Instant>,
-    /// Window geometry (outer position + inner size, logical points) as it
-    /// currently stands on disk. Seeded from the restored config at startup
-    /// so the first sampled frame doesn't look like a move; updated after
-    /// every successful write. `None` until the first save.
-    persisted_geometry: Option<(f32, f32, f32, f32)>,
-    /// Geometry seen in the latest frame plus when it last changed. A drag
-    /// emits a fresh rect every frame, so writes wait until the window has
-    /// been still for `GEOMETRY_SETTLE` — the TOML gets one write per move,
-    /// not sixty per second.
-    pending_geometry: Option<((f32, f32, f32, f32), Instant)>,
+    /// Windowed position and size, in logical points.
+    geometry: GeometryTracker,
     /// One-shot guard for the off-screen rescue: it runs once, shortly
     /// after launch, when the restored position may point at a display that
     /// is no longer connected.
@@ -587,7 +685,7 @@ impl WireDeskApp {
         incoming_cancel: Arc<AtomicBool>,
         current_outgoing_label: Arc<std::sync::Mutex<String>>,
     ) -> Self {
-        let runtime_serial_port = initial_config.port.clone();
+        let runtime_transport_label = transport_label(&initial_config);
         let runtime_preferred_monitor = initial_config.preferred_monitor.clone();
         let initial_w = initial_config.width;
         let initial_h = initial_config.height;
@@ -602,7 +700,7 @@ impl WireDeskApp {
             screen_h: initial_h,
             clipboard_text: String::new(),
             status_msg: "ready".into(),
-            runtime_serial_port,
+            runtime_transport_label,
             events_rx: Some(events_rx),
             outgoing_tx,
             tap_events_rx: Some(tap_events_rx),
@@ -624,8 +722,7 @@ impl WireDeskApp {
             monitor_fallback_msg: None,
             pre_fullscreen_geometry: None,
             fullscreen_cmd_at: None,
-            persisted_geometry: None,
-            pending_geometry: None,
+            geometry: GeometryTracker::default(),
             offscreen_check: Some(OffscreenCheck::Armed(Instant::now())),
             pending_position_restore: None,
             last_dock_icon_apply: None,
@@ -687,7 +784,7 @@ impl WireDeskApp {
     /// winit. Without it the first frame's sample differs from `None` and
     /// we'd rewrite a byte-identical config on every launch.
     pub fn set_restored_geometry(&mut self, geometry: Option<(f32, f32, f32, f32)>) {
-        self.persisted_geometry = geometry;
+        self.geometry.settled = geometry;
     }
 
     fn refresh_available_ports(&mut self) {
@@ -695,7 +792,7 @@ impl WireDeskApp {
             self.available_ports = ports
                 .into_iter()
                 .map(|p| p.port_name)
-                .filter(|n| n.starts_with("/dev/cu."))
+                .filter(|name| visible_serial_port(name, cfg!(windows)))
                 .collect();
         }
     }
@@ -747,36 +844,16 @@ impl WireDeskApp {
                 // pattern, matches the rest of the panel).
                 ui.horizontal(|ui| {
                     ui.label("Transport:");
+                    let choices = transport_choices(cfg!(windows));
                     egui::ComboBox::from_id_salt("settings_transport")
-                        .selected_text(match cfg.transport.as_str() {
-                            "bluetooth" => "Bluetooth LE",
-                            "rfcomm" => "Bluetooth Classic (RFCOMM)",
-                            _ => "USB-Serial",
-                        })
+                        .selected_text(choices.iter().find(|(key, _)| *key == cfg.transport)
+                            .map_or("USB-Serial", |(_, label)| *label))
                         .show_ui(ui, |ui| {
-                            if ui
-                                .selectable_label(cfg.transport == "serial", "USB-Serial")
-                                .clicked()
-                            {
-                                cfg.transport = "serial".to_string();
-                                dirty = true;
-                            }
-                            if ui
-                                .selectable_label(cfg.transport == "bluetooth", "Bluetooth LE")
-                                .clicked()
-                            {
-                                cfg.transport = "bluetooth".to_string();
-                                dirty = true;
-                            }
-                            if ui
-                                .selectable_label(
-                                    cfg.transport == "rfcomm",
-                                    "Bluetooth Classic (RFCOMM)",
-                                )
-                                .clicked()
-                            {
-                                cfg.transport = "rfcomm".to_string();
-                                dirty = true;
+                            for &(key, label) in choices {
+                                if ui.selectable_label(cfg.transport == key, label).clicked() {
+                                    cfg.transport = key.to_owned();
+                                    dirty = true;
+                                }
                             }
                         });
                 });
@@ -785,7 +862,7 @@ impl WireDeskApp {
                     // Bluetooth Classic — host address (empty = any paired
                     // computer that publishes the WireDesk service) and the
                     // RFCOMM channel (0 = look it up over SDP). service_uuid
-                    // and keepalive stay in config.toml.
+                    // and keepalive stay in the settings file.
                     ui.horizontal(|ui| {
                         ui.label("Host address:");
                         if ui
@@ -816,14 +893,16 @@ impl WireDeskApp {
                     });
                     ui.label(
                         egui::RichText::new(
-                            "Pair Mac↔Win11 once via System Settings → Bluetooth, and run the host with transport = \"rfcomm\". ~120 KB/s, ~10 ms round-trip. Channel 0 would ask the host SDP server for the number, which macOS cannot read, so keep the fixed default.",
+                            if cfg!(windows) {
+                                "Pair both PCs in Bluetooth settings. Choose Bluetooth Classic on the host and use the same channel on both PCs."
+                            } else {
+                                "Pair Mac↔Win11 once via System Settings → Bluetooth, and run the host with transport = \"rfcomm\". ~120 KB/s, ~10 ms round-trip. Channel 0 would ask the host SDP server for the number, which macOS cannot read, so keep the fixed default."
+                            },
                         )
                         .small()
                         .color(egui::Color32::GRAY),
                     );
-                }
-
-                if cfg.transport == "bluetooth" {
+                } else if cfg.transport == "bluetooth" {
                     // Bluetooth LE — minimal UX: show peer name and
                     // connect timeout. service_uuid stays in config.toml
                     // for advanced setups (very rarely needs editing).
@@ -882,7 +961,7 @@ impl WireDeskApp {
                             .add(
                                 egui::TextEdit::singleline(&mut cfg.port)
                                     .desired_width(220.0)
-                                    .hint_text("/dev/cu.usbserial-XXX"),
+                                    .hint_text(crate::config::DEFAULT_PORT),
                             )
                             .changed()
                         {
@@ -1009,16 +1088,13 @@ impl WireDeskApp {
             });
 
             // ---- Clipboard group ----
-            // Two independent toggles for image clipboard sync. Text always
-            // syncs (cheap, low-bandwidth). Each checkbox flips a runtime
-            // `Arc<AtomicBool>` shared with the poll thread (send) and
-            // IncomingClipboard (receive) — takes effect immediately, no
-            // restart needed. Save persists the values to config.toml.
+            // Each direction takes effect immediately. Save persists the
+            // values for the next launch.
             ui.group(|ui| {
                 ui.label(egui::RichText::new("Clipboard").strong());
                 let mut send_imgs = cfg.send_images;
                 if ui
-                    .checkbox(&mut send_imgs, "Send images (Mac → Host)")
+                    .checkbox(&mut send_imgs, "Send images to host")
                     .changed()
                 {
                     cfg.send_images = send_imgs;
@@ -1027,7 +1103,7 @@ impl WireDeskApp {
                 }
                 let mut recv_imgs = cfg.receive_images;
                 if ui
-                    .checkbox(&mut recv_imgs, "Receive images (Host → Mac)")
+                    .checkbox(&mut recv_imgs, "Receive images from host")
                     .changed()
                 {
                     cfg.receive_images = recv_imgs;
@@ -1041,7 +1117,7 @@ impl WireDeskApp {
                 // touching text/image.
                 let mut recv_files = cfg.receive_files;
                 if ui
-                    .checkbox(&mut recv_files, "Receive files (Host → Mac)")
+                    .checkbox(&mut recv_files, "Receive files from host")
                     .changed()
                 {
                     cfg.receive_files = recv_files;
@@ -1054,7 +1130,7 @@ impl WireDeskApp {
                 // the user can keep files local while still syncing text.
                 let mut send_files = cfg.send_files;
                 if ui
-                    .checkbox(&mut send_files, "Send files (Mac → Host)")
+                    .checkbox(&mut send_files, "Send files to host")
                     .changed()
                 {
                     cfg.send_files = send_files;
@@ -1063,7 +1139,7 @@ impl WireDeskApp {
                 }
                 let mut send_txt = cfg.send_text;
                 if ui
-                    .checkbox(&mut send_txt, "Send text (Mac → Host)")
+                    .checkbox(&mut send_txt, "Send text to host")
                     .changed()
                 {
                     cfg.send_text = send_txt;
@@ -1072,7 +1148,7 @@ impl WireDeskApp {
                 }
                 let mut recv_txt = cfg.receive_text;
                 if ui
-                    .checkbox(&mut recv_txt, "Receive text (Host → Mac)")
+                    .checkbox(&mut recv_txt, "Receive text from host")
                     .changed()
                 {
                     cfg.receive_text = recv_txt;
@@ -1190,28 +1266,22 @@ impl WireDeskApp {
             self.refresh_available_ports();
         }
         if want_reset {
-            self.pending_config = ClientConfig::default();
+            self.geometry.reset_settings(&mut self.pending_config);
             self.config_dirty = true;
         }
-        if want_save {
+        if want_save || want_save_and_restart {
+            // Restart exits the process before on_exit can flush a move.
+            self.geometry.take_pending(&mut self.pending_config);
             match self.pending_config.save() {
                 Ok(()) => {
                     self.config_dirty = false;
+                    if want_save_and_restart {
+                        crate::restart::restart_app();
+                    }
                     self.save_toast = Some((
                         "Saved. Restart WireDesk to apply.".to_string(),
                         Instant::now(),
                     ));
-                }
-                Err(e) => {
-                    self.save_toast = Some((format!("Save failed: {e}"), Instant::now()));
-                }
-            }
-        }
-        if want_save_and_restart {
-            match self.pending_config.save() {
-                Ok(()) => {
-                    self.config_dirty = false;
-                    crate::restart::restart_app();
                 }
                 Err(e) => {
                     self.save_toast = Some((format!("Save failed: {e}"), Instant::now()));
@@ -1306,7 +1376,7 @@ impl WireDeskApp {
         }
         self.capturing = !self.capturing;
         if self.capturing {
-            self.status_msg = "input captured (Cmd+Esc to release)".into();
+            self.status_msg = format!("input captured ({HOTKEY_MODIFIER}+Esc to release)");
         } else {
             self.status_msg = "input released".into();
         }
@@ -1563,14 +1633,14 @@ impl WireDeskApp {
 
     /// Queue the move back to the pre-fullscreen spot.
     ///
-    /// Falls back to the geometry persisted in `config.toml` when there's no
+    /// Falls back to the last settled window geometry when there's no
     /// in-process snapshot — that covers leaving a fullscreen the app never
     /// saw begin (the green button or ⌃⌘F while we weren't looking).
     fn queue_position_restore(&mut self, ctx: &egui::Context) {
-        let target = self.pre_fullscreen_geometry.take().or_else(|| {
-            self.persisted_geometry
-                .map(|(x, y, w, h)| (egui::pos2(x, y), egui::vec2(w, h)))
-        });
+        let target = self
+            .pre_fullscreen_geometry
+            .take()
+            .or_else(|| self.geometry.restore_target());
         let Some((pos, size)) = target else {
             log::warn!(
                 "leaving fullscreen with no saved geometry — window stays where macOS puts it"
@@ -1624,7 +1694,7 @@ impl WireDeskApp {
         if actual {
             // Entered fullscreen without us: the outer rect is already the
             // whole screen, so the in-process snapshot would be useless.
-            // `queue_position_restore` falls back to the persisted geometry,
+            // `queue_position_restore` falls back to the settled geometry,
             // which `track_window_geometry` kept current until this moment.
             self.pre_fullscreen_geometry = None;
         } else {
@@ -1694,29 +1764,11 @@ impl WireDeskApp {
         let Some(sampled) = self.sample_window_geometry(ctx) else {
             return;
         };
-        if !geometry_changed(self.persisted_geometry, sampled) {
-            // Back where it started (or never moved) — drop any armed write
-            // so a nudge-and-undo doesn't touch the config at all.
-            self.pending_geometry = None;
-            return;
-        }
-        match self.pending_geometry {
-            Some((prev, _)) if !geometry_changed(Some(prev), sampled) => {
-                // Still in the same place — check whether it has been there
-                // long enough to commit.
-                if let Some((geom, since)) = self.pending_geometry {
-                    if since.elapsed() >= GEOMETRY_SETTLE {
-                        self.write_window_geometry(geom);
-                        self.pending_geometry = None;
-                    } else {
-                        ctx.request_repaint_after(GEOMETRY_SETTLE.saturating_sub(since.elapsed()));
-                    }
-                }
-            }
-            _ => {
-                // Moved (or first sample of this move) — restart the timer.
-                self.pending_geometry = Some((sampled, Instant::now()));
-                ctx.request_repaint_after(GEOMETRY_SETTLE);
+        if let Some(delay) = self.geometry.observe(sampled, Instant::now()) {
+            if delay.is_zero() {
+                self.flush_window_geometry();
+            } else {
+                ctx.request_repaint_after(delay);
             }
         }
     }
@@ -1736,28 +1788,12 @@ impl WireDeskApp {
         crate::config::sane_window_geometry(outer.min.x, outer.min.y, inner.width(), inner.height())
     }
 
-    /// Write geometry to the config, keeping `persisted_geometry` in sync.
-    /// A failed write is logged once and the in-memory value left alone, so
-    /// the next settle retries rather than assuming the save landed.
-    fn write_window_geometry(&mut self, geom: (f32, f32, f32, f32)) {
-        let (x, y, w, h) = geom;
-        match crate::config::save_window_geometry(x, y, w, h) {
-            Ok(()) => {
-                self.persisted_geometry = Some(geom);
-                log::debug!("window geometry saved: {w}x{h} at {x},{y}");
-            }
-            Err(e) => log::warn!("could not save window geometry: {e}"),
-        }
-    }
-
-    /// Commit any geometry still waiting out its settle timer. Called from
-    /// `on_exit` so a move immediately followed by Cmd+Q isn't lost.
+    /// Also called from `on_exit` in case the user quits during a move.
     fn flush_window_geometry(&mut self) {
-        if let Some((geom, _)) = self.pending_geometry.take() {
-            if geometry_changed(self.persisted_geometry, geom) {
-                self.write_window_geometry(geom);
-            }
-        }
+        self.geometry.flush(
+            &mut self.pending_config,
+            crate::config::save_window_geometry,
+        );
     }
 
     /// One-shot rescue for a restored position pointing at a display that is
@@ -2027,12 +2063,12 @@ impl WireDeskApp {
         let (banner_fill, banner_text) = if link_lost {
             (
                 egui::Color32::from_rgb(180, 140, 0).linear_multiply(0.35),
-                "HOST LINK LOST — reconnecting…",
+                "HOST LINK LOST — reconnecting…".to_owned(),
             )
         } else {
             (
                 COLOR_CAPTURE_RED.linear_multiply(0.3),
-                "CAPTURING — Cmd+Esc to release",
+                format!("CAPTURING — {HOTKEY_MODIFIER}+Esc to release"),
             )
         };
 
@@ -2153,31 +2189,31 @@ impl WireDeskApp {
                 });
                 ui.add_space(20.0);
 
-                ui.label("Active hotkeys (intercepted locally — not sent to Host):");
+                ui.label("Local shortcuts");
                 ui.indent("local_hotkeys", |ui| {
-                    ui.label("• Cmd+Esc — release capture");
-                    ui.label("• Cmd+Enter — toggle fullscreen");
+                    ui.label(format!("• {HOTKEY_MODIFIER}+Esc — release capture"));
+                    ui.label(format!("• {HOTKEY_MODIFIER}+Enter — toggle fullscreen"));
                 });
                 ui.add_space(8.0);
 
-                ui.label("Forwarded to Host (Cmd → Ctrl mapping):");
+                ui.label("Forwarded to host");
                 ui.indent("forwarded", |ui| {
-                    ui.label("• Cmd+Space → Win+Space (input language toggle)");
-                    ui.label("• Cmd+C / Cmd+V → Ctrl+C / Ctrl+V");
-                    ui.label("• Cmd+Tab, Cmd+Q, etc. — all Cmd-combos go to Host");
+                    if cfg!(windows) {
+                        ui.label("• Win+Space — switch the input language");
+                        ui.label("• Ctrl+C / Ctrl+V — copy and paste");
+                        ui.label("• Alt+Tab — switch windows on the host");
+                    } else {
+                        ui.label("• Cmd+Space → Win+Space (input language toggle)");
+                        ui.label("• Cmd+C / Cmd+V → Ctrl+C / Ctrl+V");
+                        ui.label("• Cmd+Tab, Cmd+Q, etc. — all Cmd-combos go to Host");
+                    }
                     ui.label("• Letters, digits, function keys, arrows — direct");
                 });
                 ui.add_space(12.0);
 
-                ui.label(
-                    "Clipboard auto-syncs both ways every ~500 ms — copy on either \
-                     side appears on the other.",
-                );
+                ui.label("Choose which clipboard items to sync in Settings.");
                 ui.add_space(8.0);
-                ui.weak(
-                    "Tap pauses automatically when this window loses focus — switch \
-                     to another Mac app and Cmd-shortcuts work locally again.",
-                );
+                ui.weak("Capture pauses when this window loses focus.");
             });
     }
 
@@ -2446,27 +2482,7 @@ impl eframe::App for WireDeskApp {
                         ui.label(status_text);
                     });
 
-                    // Show the actual transport that's open. Pre-Plan-C this was
-                    // always "Serial: /dev/cu.…"; with the BLE option in play we
-                    // show "Bluetooth: <peer-name>" when transport=bluetooth so
-                    // the chrome reflects what actually opened.
-                    if self.pending_config.transport == "bluetooth" {
-                        let peer = if self.pending_config.bluetooth.peer_name.is_empty() {
-                            "(any host)".to_string()
-                        } else {
-                            self.pending_config.bluetooth.peer_name.clone()
-                        };
-                        ui.label(format!("Bluetooth: {peer}"));
-                    } else if self.pending_config.transport == "rfcomm" {
-                        let peer = if self.pending_config.rfcomm.peer_address.is_empty() {
-                            "(any paired host)".to_string()
-                        } else {
-                            self.pending_config.rfcomm.peer_address.clone()
-                        };
-                        ui.label(format!("Bluetooth Classic: {peer}"));
-                    } else {
-                        ui.label(format!("Serial: {}", self.runtime_serial_port));
-                    }
+                    ui.label(&self.runtime_transport_label);
 
                     // Clipboard progress line — only renders when a transfer is
                     // active. Outgoing and incoming are both possible at the same
@@ -2560,12 +2576,13 @@ impl eframe::App for WireDeskApp {
                             self.toggle_desktop_fullscreen(ctx);
                         }
                     });
-                    let capture_label = if self.capturing {
-                        "Input: CAPTURED (Cmd+Esc to release)"
+                    if self.capturing {
+                        ui.label(format!(
+                            "Input: CAPTURED ({HOTKEY_MODIFIER}+Esc to release)"
+                        ));
                     } else {
-                        "Input: released"
-                    };
-                    ui.label(capture_label);
+                        ui.label("Input: released");
+                    }
 
                     ui.separator();
 
@@ -2579,7 +2596,7 @@ impl eframe::App for WireDeskApp {
                             self.clipboard_text.clone()
                         };
                         ui.code(preview);
-                        if ui.button("Copy to Mac clipboard").clicked() {
+                        if ui.button("Copy to local clipboard").clicked() {
                             ctx.copy_text(self.clipboard_text.clone());
                         }
                     }
@@ -2822,6 +2839,37 @@ mod tests {
         assert!(app.should_show_chrome());
     }
 
+    #[test]
+    fn port_picker_accepts_windows_com_ports_and_excludes_mac_tty_aliases() {
+        assert!(visible_serial_port("COM3", true));
+        assert!(visible_serial_port("COM19", true));
+        assert!(visible_serial_port("/dev/cu.usbserial-140", false));
+        assert!(!visible_serial_port("/dev/tty.usbserial-140", false));
+    }
+
+    #[test]
+    fn transport_picker_only_offers_supported_transports() {
+        for windows in [false, true] {
+            let choices = transport_choices(windows);
+            for key in ["serial", "bluetooth", "rfcomm"] {
+                let (resolved, _) = crate::config::resolve_transport(key, windows);
+                assert_eq!(choices.iter().any(|(id, _)| *id == key), key == resolved);
+            }
+        }
+    }
+
+    #[test]
+    fn capture_hint_and_transport_status_match_the_running_client() {
+        let mut app = make_app();
+        let original = app.runtime_transport_label.clone();
+        app.pending_config.transport = "rfcomm".into();
+        assert_eq!(app.runtime_transport_label, original);
+        assert_ne!(transport_label(&app.pending_config), original);
+        app.toggle_capture();
+        let shortcut = if cfg!(windows) { "Ctrl+Esc" } else { "Cmd+Esc" };
+        assert!(app.status_msg.contains(shortcut));
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn desktop_capture_waits_for_visible_frame_and_never_reengages_after_release() {
@@ -3032,6 +3080,117 @@ mod tests {
             egui::pos2(1375.0, 1200.0),
             egui::pos2(1375.0, 823.0)
         ));
+    }
+
+    #[test]
+    fn geometry_invalid_config_does_not_rearm_timer_without_a_move() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("client.toml");
+        std::fs::write(&path, "port = [").unwrap();
+        let mut tracker = GeometryTracker::default();
+        let mut edits = ClientConfig {
+            port: "COM19".into(),
+            ..Default::default()
+        };
+        let start = Instant::now();
+        let rect = (10., 20., 520., 760.);
+        let save = |x, y, w, h| crate::config::save_window_geometry_to(&path, x, y, w, h);
+        assert_eq!(tracker.observe(rect, start), Some(GEOMETRY_SETTLE));
+        let end = start + GEOMETRY_SETTLE;
+        assert_eq!(tracker.observe(rect, end), Some(Duration::ZERO));
+        tracker.flush(&mut edits, save);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "port = [");
+        assert_eq!(tracker.observe(rect, end + GEOMETRY_SETTLE), None);
+        assert_eq!(
+            tracker.restore_target(),
+            Some((egui::pos2(10., 20.), egui::vec2(520., 760.)))
+        );
+        assert_eq!(crate::config::restore_window_geometry(&edits), Some(rect));
+
+        // Once the file is repaired, a move can save again. Pending Settings
+        // edits stay local until the user actually presses Save.
+        std::fs::write(&path, "port = 'COM7'").unwrap();
+        let moved = (-35., 40., 520., 760.);
+        let later = end + GEOMETRY_SETTLE * 2;
+        assert_eq!(tracker.observe(moved, later), Some(GEOMETRY_SETTLE));
+        assert_eq!(
+            tracker.observe(moved, later + GEOMETRY_SETTLE),
+            Some(Duration::ZERO)
+        );
+        tracker.flush(&mut edits, save);
+        let saved = ClientConfig::load_from(&path);
+        assert_eq!(saved.port, "COM7");
+        assert_eq!(crate::config::restore_window_geometry(&saved), Some(moved));
+        edits.save_to(&path).unwrap();
+        let saved = ClientConfig::load_from(&path);
+        assert_eq!(saved.port, "COM19");
+        assert_eq!(crate::config::restore_window_geometry(&saved), Some(moved));
+    }
+
+    #[test]
+    fn geometry_explicit_save_includes_move_before_settle_timer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("client.toml");
+        let mut tracker = GeometryTracker::default();
+        let mut edits = ClientConfig::default();
+        let rect = (-37., 20., 520., 760.);
+        let start = Instant::now();
+        tracker.observe(rect, start);
+        tracker.take_pending(&mut edits);
+        edits.save_to(&path).unwrap();
+        let saved = ClientConfig::load_from(&path);
+        assert_eq!(crate::config::restore_window_geometry(&saved), Some(rect));
+        assert_eq!(tracker.observe(rect, start + GEOMETRY_SETTLE), None);
+        tracker.flush(&mut edits, |_, _, _, _| panic!("already saved"));
+    }
+
+    #[test]
+    fn geometry_reset_cancels_an_earlier_move_even_before_the_timer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("client.toml");
+        let rect = (10., 20., 520., 760.);
+        let start = Instant::now();
+        for already_saved in [true, false] {
+            let mut tracker = GeometryTracker::default();
+            let mut edits = ClientConfig::default();
+            tracker.observe(rect, start);
+            if already_saved {
+                tracker.take_pending(&mut edits);
+            }
+            tracker.reset_settings(&mut edits);
+            tracker.take_pending(&mut edits);
+            edits.save_to(&path).unwrap();
+            let saved = ClientConfig::load_from(&path);
+            assert_eq!(crate::config::restore_window_geometry(&saved), None);
+            assert_eq!(tracker.observe(rect, start + GEOMETRY_SETTLE), None);
+            tracker.flush(&mut edits, |_, _, _, _| panic!("reset was undone"));
+            assert_eq!(
+                tracker.observe((44., 55., 520., 760.), start + GEOMETRY_SETTLE),
+                Some(GEOMETRY_SETTLE)
+            );
+        }
+    }
+
+    #[test]
+    fn geometry_exit_flushes_only_the_last_pending_move_once() {
+        let mut tracker = GeometryTracker::default();
+        let mut edits = ClientConfig::default();
+        let start = Instant::now();
+        let rect = (10., 20., 520., 760.);
+        let moved = (50., 60., 520., 760.);
+        tracker.observe(rect, start);
+        tracker.observe(moved, start);
+        let mut writes = Vec::new();
+        let mut save = |x, y, w, h| {
+            writes.push((x, y, w, h));
+            Ok(())
+        };
+        tracker.flush(&mut edits, &mut save);
+        tracker.flush(&mut edits, &mut save);
+        assert_eq!(writes, [moved]);
+        assert_eq!(tracker.observe(rect, start), Some(GEOMETRY_SETTLE));
+        assert_eq!(tracker.observe(moved, start), None);
+        tracker.flush(&mut edits, |_, _, _, _| panic!("cancelled move"));
     }
 
     #[test]

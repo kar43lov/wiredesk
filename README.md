@@ -177,18 +177,19 @@ cargo build  -p wiredesk-client --target x86_64-pc-windows-gnu
 
 > First time? Read **[docs/setup.md](docs/setup.md)** — covers wiring, port discovery, Rust install on Windows (incl. how to do it under "Continent" lockdown), and handshake troubleshooting.
 
-Hardcoded fallback defaults are baked in for a bare CH340 cable (`COM3`, `/dev/cu.usbserial-120`, 115200 baud, 2560×1440) — override with flags, `config.toml`, or (Mac CLI only) let `wd` auto-detect the serial adapter by USB VID. See [wd port/baud auto-resolve](#wd-portbaud-auto-resolve) below.
+The defaults suit a bare CH340 cable (`COM3`, `/dev/cu.usbserial-120`, 115200 baud, 2560×1440). Override them with flags or saved settings. The Mac CLI can also [detect the serial adapter by USB VID](#wd-portbaud-auto-resolve).
 
 ### Configuration
 
-Both binaries persist their settings in TOML at the OS config dir:
+Settings are stored in the OS configuration directory.
 
 | Platform | Path |
 |----------|------|
-| Windows  | `%APPDATA%\WireDesk\config.toml` |
-| macOS    | `~/Library/Application Support/WireDesk/config.toml` |
+| Windows host | `%APPDATA%\WireDesk\config.toml` |
+| Windows client | `%APPDATA%\WireDesk\client.toml` |
+| macOS client | `~/Library/Application Support/WireDesk/config.toml` |
 
-Resolution order (low → high precedence): hardcoded defaults → `config.toml` → CLI flags.
+Command-line flags override saved settings, which override built-in defaults.
 
 ### Host (Windows) — tray agent
 
@@ -255,15 +256,22 @@ Differences from the Mac client, all of them consequences of the platform:
 | Transport | serial, BLE or RFCOMM | serial or RFCOMM (no BLE) |
 | `wd` / `wd --exec` | yes | not yet |
 
-Settings and logs live in `%APPDATA%\WireDesk\` — same layout as the host,
-so a machine running both keeps `config.toml` for the client and
-`host.log.*` / `client.log.*` side by side. First launch defaults to `COM3`;
-pick the real adapter in Settings → Port and hit **Save & Restart**.
+Choose your adapter in **Settings → Port** and click **Save & Restart**.
+The default is `COM3`. The client writes `client.toml` and `client.log.*`
+under `%APPDATA%\WireDesk\`. The host keeps `config.toml` and `host.log.*`.
 
-`Ctrl+Esc` is normally the Windows shortcut for the Start menu. While capture
-is on, the hook takes it first, which is the point — the keystroke is meant
-for the host. Two combos the OS keeps for itself and never delivers to any
-hook: **Ctrl+Alt+Del** and **Win+L**.
+On upgrade, if `client.toml` is missing, the client reads an older
+`config.toml` that contains client settings such as `client_name` or
+`send_text` and no host settings such as `host_name`, `run_on_startup` or
+`start_browser`. The first save, including a window move, writes only
+`client.toml`. The original file stays in place. For a host, mixed or
+ambiguous file, the client retains only explicit clipboard restrictions.
+If you set only a port and baud rate by hand, enter those settings again
+or copy the desired fields into `client.toml`.
+
+While WireDesk has focus, `Ctrl+Esc` toggles capture locally. Windows
+reserves **Ctrl+Alt+Del** and **Win+L**. Release capture before typing a
+local password.
 
 ### Client (macOS) — terminal (`wd`)
 
@@ -394,26 +402,25 @@ apps/
 
 ## Status
 
-Working end-to-end on real hardware, in daily use for a single-operator setup.
-Everything in the feature list above is implemented and live-tested; the
-[known limitations](docs/known-limitations.md) are things that will not be
-fixed rather than things that are missing.
+The macOS client and Windows host are in daily use on real hardware.
+See [known limitations](docs/known-limitations.md) for platform differences.
+
+The macOS workspace test run on 2026-12-26 covered the following components.
 
 | Component | Tests |
 |---|--:|
-| `wiredesk-client` (GUI, input, clipboard) | 358 |
-| `wiredesk-host` (Windows agent) | 180 |
-| `wiredesk-exec-core` (shared `wd --exec` runner) | 119 |
-| `wiredesk-protocol` (framing, COBS, CRC-16) | 88 |
+| `wiredesk-client` (GUI, input, clipboard) | 402 |
+| `wiredesk-host` (Windows agent) | 207 |
+| `wiredesk-exec-core` (shared `wd --exec` runner) | 120 |
+| `wiredesk-protocol` (framing, COBS, CRC-16) | 95 |
 | `wiredesk-transport` (serial, BLE, RFCOMM, port detection) | 78 |
 | `wiredesk-term` (`wd` CLI) | 50 |
 | `wiredesk-core` (shared types, clipboard files) | 31 |
-| **Total** | **904** |
+| `wiredesk-browser` and `wiredesk-browser-cli` | 18 |
+| **Total passed** | **1001** |
 
-Plus 6 ignored tests: five need a live Windows session, one a real OS
-clipboard. `cargo test --workspace` runs clean in parallel on both platforms —
-the macOS host-package flake was fixed on 2026-09-11 (unit tests no longer open
-the system clipboard, and the calls that remain are serialised).
+Six tests were skipped. Three require the system clipboard, one changes
+Windows startup settings, and two cover deferred mixed text/image handling.
 
 **Maturity by area:**
 
@@ -422,7 +429,7 @@ the system clipboard, and the calls that remain are serialised).
 | Input, clipboard (text / image / single file), fullscreen | Stable |
 | Serial transport, auto-recovery from a frame-error storm | Stable |
 | `wd` / `wd --exec` shell over the same link (macOS) | Stable |
-| Windows client | New — builds, lints and links; awaiting live use |
+| Windows client | Native build, tests and offline GUI startup verified. Physical input and a two-PC Windows session still need a live test. |
 | Bluetooth Classic (RFCOMM) transport | Live-verified Mac ↔ Win11 on a fixed channel with pairing required; SDP lookup does not work from macOS |
 | Bluetooth LE transport | Works, but slower than serial; kept as a fallback |
 | Multi-file clipboard, directories, smooth video | Out of scope by design |
