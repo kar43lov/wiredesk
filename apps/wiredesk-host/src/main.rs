@@ -15,6 +15,9 @@ mod logging;
 mod session;
 mod session_thread;
 mod shell;
+#[cfg(test)]
+#[path = "../../test-support/trace.rs"]
+mod test_trace;
 mod ui;
 
 use std::sync::mpsc;

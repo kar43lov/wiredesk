@@ -4,7 +4,7 @@ use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use wiredesk_browser::Hub;
 
 const MAX_HEADER: usize = 16 * 1024;
@@ -12,16 +12,30 @@ const PANEL: &str = include_str!("panel.html");
 const DESKTOP_JS: &str = include_str!("desktop.js");
 
 fn header(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
-    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
-    read_header(stream)
+    header_until(stream, Instant::now() + Duration::from_secs(2))
 }
 
-fn read_header<R: Read>(stream: &mut R) -> io::Result<Vec<u8>> {
+fn header_until(stream: &mut TcpStream, deadline: Instant) -> io::Result<Vec<u8>> {
+    // On BSD the accepted socket inherits O_NONBLOCK from the listener.
+    // Only this worker waits for the header. The hub re-enables nonblocking I/O.
+    stream.set_nonblocking(false)?;
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    read_header(|buf| {
+        // A trickle of bytes must not hold a header slot indefinitely.
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        stream.set_read_timeout(Some(left))?;
+        stream.read(buf)
+    })
+}
+
+fn read_header(mut read: impl FnMut(&mut [u8]) -> io::Result<usize>) -> io::Result<Vec<u8>> {
     let mut data = Vec::new();
     let mut buffer = [0; 1024];
     loop {
-        let n = stream.read(&mut buffer)?;
+        let n = read(&mut buffer)?;
         if n == 0 {
             return Err(io::Error::other("HTTP header EOF"));
         }
@@ -138,7 +152,7 @@ fn targets(token: &str) -> io::Result<Vec<u8>> {
 fn read_discovery<R: Read>(stream: &mut R) -> io::Result<Vec<u8>> {
     // Chrome's DevTools HTTP server keeps sockets open even when asked for
     // Connection: close. EOF is not the response boundary: Content-Length is.
-    let raw = read_header(stream)?;
+    let raw = read_header(|buf| stream.read(buf))?;
     if !raw.starts_with(b"HTTP/1.1 200") {
         return Err(io::Error::other("CDP discovery failed"));
     }
@@ -310,6 +324,41 @@ pub fn start(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expired_header_deadline_is_not_renewed_by_more_input() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut accepted, _) = listener.accept().unwrap();
+        client.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+        let err = header_until(&mut accepted, Instant::now()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn accepted_socket_waits_for_the_rest_of_a_split_header() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut accepted, _) = listener.accept().unwrap();
+        // Reproduce BSD accept() semantics on every platform.
+        accepted.set_nonblocking(true).unwrap();
+        client.write_all(b"GET / HTTP/1.1\r\n").unwrap();
+        let (started, reading) = std::sync::mpsc::channel();
+        let reader = thread::spawn(move || {
+            started.send(()).unwrap();
+            // Keep the socket alive until the writer has finished, even on an error.
+            (header(&mut accepted), accepted)
+        });
+        reading.recv_timeout(Duration::from_secs(5)).unwrap();
+        thread::sleep(Duration::from_millis(75));
+        client.write_all(b"Host: localhost\r\n\r\n").unwrap();
+        let (result, _socket) = reader.join().unwrap();
+        assert_eq!(
+            result.unwrap(),
+            b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        );
+    }
+
     #[test]
     fn desktop_requires_owner_key_and_generation_before_opening_stream() {
         let cdp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();

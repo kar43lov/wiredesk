@@ -152,7 +152,7 @@ pub enum TapEvent {
 /// `CGEventPost`-driven paste tool) — without the deferral the synthesized
 /// paste fires before Mac→Host clipboard sync catches up, and Host pastes
 /// the *previous* clipboard content. The dispatcher holds the combo for
-/// up to 2 s while `outgoing_text_in_flight` is true, plus a short grace
+/// up to 4 s while `outgoing_text_in_flight` is true, plus a short grace
 /// for Host to commit, then emits the packets in order.
 pub type SyntheticCombo = Vec<Packet>;
 
@@ -204,6 +204,26 @@ struct LateStart {
 }
 
 impl TapHandle {
+    /// Exercise the capture state without installing a global keyboard hook
+    /// on the machine running unit tests.
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        outgoing_tx: mpsc::Sender<Packet>,
+        swap_om_cmd: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            enabled: Arc::new(AtomicBool::new(false)),
+            passive: Arc::new(AtomicBool::new(false)),
+            swap_om_cmd,
+            prev_flags: Arc::new(AtomicU64::new(0)),
+            outgoing_tx,
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            inner: None,
+            #[cfg(target_os = "macos")]
+            late: None,
+        }
+    }
+
     /// macOS: start the tap in place once Accessibility is granted to the
     /// running process. The permission screen used to demand a relaunch —
     /// macOS applies the grant immediately, the tap simply had never been
@@ -212,7 +232,7 @@ impl TapHandle {
     #[cfg(target_os = "macos")]
     pub fn try_start_late(&mut self) -> bool {
         if self.inner.is_some() {
-            return true;
+            return self.is_active();
         }
         if !is_permission_granted() {
             return false;
@@ -303,15 +323,11 @@ impl TapHandle {
         self.enabled.load(Ordering::SeqCst)
     }
 
-    /// Is the tap thread actually running? On macOS this is `true` only when
-    /// Accessibility permission was granted at startup; on other platforms
-    /// it's always `false` (no tap implementation). UI uses this to decide
-    /// whether egui-side key forwarding should be skipped (when the tap is
-    /// active, it's the sole source of key events to avoid double KeyDown).
+    /// A failed or exited hook must not suppress egui key forwarding.
     pub fn is_active(&self) -> bool {
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
-            self.inner.is_some()
+            self.inner.as_ref().is_some_and(|inner| inner.is_running())
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
@@ -489,7 +505,31 @@ mod macos {
         join: Option<thread::JoinHandle<()>>,
     }
 
+    // macOS delivers tap-disabled notifications out of band. Their type
+    // values (0xfffffffe and 0xffffffff) are not bit indices in a u64.
+    const KEY_EVENTS: [CGEventType; 3] = [
+        CGEventType::KeyDown,
+        CGEventType::KeyUp,
+        CGEventType::FlagsChanged,
+    ];
+
+    #[test]
+    fn tap_mask_only_contains_keyboard_bits() {
+        let mask = KEY_EVENTS.into_iter().fold(0u64, |mask, event| {
+            mask | 1u64
+                .checked_shl(event as u32)
+                .expect("invalid event mask bit")
+        });
+        assert_eq!(mask, (1 << 10) | (1 << 11) | (1 << 12));
+    }
+
     impl Inner {
+        pub(super) fn is_running(&self) -> bool {
+            self.join
+                .as_ref()
+                .is_some_and(|thread| !thread.is_finished())
+        }
+
         #[allow(clippy::too_many_arguments)]
         pub(super) fn start(
             enabled: Arc<AtomicBool>,
@@ -520,19 +560,11 @@ mod macos {
             let join = thread::Builder::new()
                 .name("wiredesk-keyboard-tap".into())
                 .spawn(move || {
-                    let mask = vec![
-                        CGEventType::KeyDown,
-                        CGEventType::KeyUp,
-                        CGEventType::FlagsChanged,
-                        CGEventType::TapDisabledByTimeout,
-                        CGEventType::TapDisabledByUserInput,
-                    ];
-
                     let tap_result = CGEventTap::new(
                         CGEventTapLocation::Session,
                         CGEventTapPlacement::HeadInsertEventTap,
                         CGEventTapOptions::Default,
-                        mask,
+                        KEY_EVENTS.to_vec(),
                         move |_proxy, event_type, event| {
                             // Re-enable handler — fires when macOS auto-disabled
                             // the tap (callback too slow once, user input, etc.).
@@ -1251,6 +1283,12 @@ mod windows_impl {
     }
 
     impl Inner {
+        pub(super) fn is_running(&self) -> bool {
+            self.join
+                .as_ref()
+                .is_some_and(|thread| !thread.is_finished())
+        }
+
         /// Install the hook on a dedicated thread. `None` means the hook
         /// could not be installed, in which case capture-mode stays off and
         /// the UI falls back to forwarding egui key events.
@@ -1496,16 +1534,6 @@ mod tests {
         Arc::new(AtomicBool::new(false))
     }
 
-    fn make_synth_tx() -> mpsc::Sender<SyntheticCombo> {
-        let (tx, _rx) = mpsc::channel();
-        tx
-    }
-
-    fn make_kick_tx() -> mpsc::Sender<()> {
-        let (tx, _rx) = mpsc::channel();
-        tx
-    }
-
     #[test]
     fn synthetic_paste_detects_cmd_v_only() {
         // Cmd+V → paste.
@@ -1525,28 +1553,14 @@ mod tests {
     #[test]
     fn handle_starts_disabled() {
         let (out_tx, _out_rx) = mpsc::channel();
-        let (tap_tx, _tap_rx) = mpsc::channel();
-        let h = start(
-            out_tx,
-            tap_tx,
-            make_swap_flag(),
-            make_synth_tx(),
-            make_kick_tx(),
-        );
+        let h = TapHandle::for_test(out_tx, make_swap_flag());
         assert!(!h.is_enabled());
     }
 
     #[test]
     fn enable_disable_toggles_flag() {
         let (out_tx, _out_rx) = mpsc::channel();
-        let (tap_tx, _tap_rx) = mpsc::channel();
-        let h = start(
-            out_tx,
-            tap_tx,
-            make_swap_flag(),
-            make_synth_tx(),
-            make_kick_tx(),
-        );
+        let h = TapHandle::for_test(out_tx, make_swap_flag());
         h.enable();
         assert!(h.is_enabled());
         h.disable();
@@ -1556,14 +1570,7 @@ mod tests {
     #[test]
     fn drop_does_not_panic() {
         let (out_tx, _out_rx) = mpsc::channel();
-        let (tap_tx, _tap_rx) = mpsc::channel();
-        let _h = start(
-            out_tx,
-            tap_tx,
-            make_swap_flag(),
-            make_synth_tx(),
-            make_kick_tx(),
-        );
+        let _h = TapHandle::for_test(out_tx, make_swap_flag());
     }
 
     #[test]
@@ -1578,14 +1585,7 @@ mod tests {
     #[test]
     fn disable_emits_keyup_for_held_modifiers() {
         let (out_tx, out_rx) = mpsc::channel();
-        let (tap_tx, _tap_rx) = mpsc::channel();
-        let h = start(
-            out_tx,
-            tap_tx,
-            make_swap_flag(),
-            make_synth_tx(),
-            make_kick_tx(),
-        );
+        let h = TapHandle::for_test(out_tx, make_swap_flag());
 
         // Pretend Cmd + Shift were held at the moment of disable.
         h.prev_flags
@@ -1611,14 +1611,7 @@ mod tests {
     #[test]
     fn passive_transition_releases_desktop_shortcut_modifiers_once() {
         let (out_tx, out_rx) = mpsc::channel();
-        let (tap_tx, _tap_rx) = mpsc::channel();
-        let h = start(
-            out_tx,
-            tap_tx,
-            make_swap_flag(),
-            make_synth_tx(),
-            make_kick_tx(),
-        );
+        let h = TapHandle::for_test(out_tx, make_swap_flag());
         h.enable();
         h.prev_flags
             .store(CG_FLAG_COMMAND | CG_FLAG_CONTROL, Ordering::SeqCst);
@@ -1644,14 +1637,7 @@ mod tests {
     #[test]
     fn disable_when_no_modifiers_is_silent() {
         let (out_tx, out_rx) = mpsc::channel();
-        let (tap_tx, _tap_rx) = mpsc::channel();
-        let h = start(
-            out_tx,
-            tap_tx,
-            make_swap_flag(),
-            make_synth_tx(),
-            make_kick_tx(),
-        );
+        let h = TapHandle::for_test(out_tx, make_swap_flag());
 
         h.disable();
         assert!(
@@ -1667,9 +1653,8 @@ mod tests {
         // Cmd flag (Karabiner remap pre-applied), but with swap on we
         // forward as Alt to Host. Disable must emit Alt-up, not Ctrl-up.
         let (out_tx, out_rx) = mpsc::channel();
-        let (tap_tx, _tap_rx) = mpsc::channel();
         let swap = Arc::new(AtomicBool::new(true));
-        let h = start(out_tx, tap_tx, swap, make_synth_tx(), make_kick_tx());
+        let h = TapHandle::for_test(out_tx, swap);
 
         h.prev_flags.store(CG_FLAG_COMMAND, Ordering::SeqCst);
         h.disable();

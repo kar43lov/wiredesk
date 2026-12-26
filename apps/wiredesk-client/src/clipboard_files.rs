@@ -88,7 +88,7 @@ fn clipboard_changed(last: &mut i64, current: i64) -> bool {
 ///
 /// * Updates `*last_change_count` to the current `NSPasteboard.changeCount()`
 ///   when the count differs, regardless of the read outcome — this guarantees
-///   the next call short-circuits on an unchanged pasteboard even if the
+///   the next call (except for an explicit retry) skips an unchanged pasteboard even if the
 ///   current call rejected the contents (e.g., multi-file selection).
 /// * Returns `Some(path)` when the pasteboard contains exactly one
 ///   `public.file-url` entry whose URL has a `file://` scheme and a
@@ -101,7 +101,7 @@ fn clipboard_changed(last: &mut i64, current: i64) -> bool {
 #[cfg(target_os = "macos")]
 // Blessed pasteboard access: the lock is taken below, before the first call.
 #[allow(clippy::disallowed_methods)]
-pub fn poll_file_url(last_change_count: &mut i64) -> Option<PathBuf> {
+pub fn poll_file_url(last_change_count: &mut i64, retry: bool) -> Option<PathBuf> {
     use objc2_app_kit::{NSPasteboard, NSPasteboardTypeFileURL};
     use objc2_foundation::NSURL;
 
@@ -116,7 +116,7 @@ pub fn poll_file_url(last_change_count: &mut i64) -> Option<PathBuf> {
     // call only.
     let pb = unsafe { NSPasteboard::generalPasteboard() };
     let current = unsafe { pb.changeCount() } as i64;
-    if !clipboard_changed(last_change_count, current) {
+    if !clipboard_changed(last_change_count, current) && !retry {
         return None;
     }
 
@@ -174,20 +174,20 @@ pub fn poll_file_url(last_change_count: &mut i64) -> Option<PathBuf> {
 /// The sequence number is a `u32` that wraps; widening it to `i64` keeps the
 /// shared counter type, and a wrap merely costs one extra probe.
 #[cfg(target_os = "windows")]
-pub fn poll_file_url(last_change_count: &mut i64) -> Option<PathBuf> {
+pub fn poll_file_url(last_change_count: &mut i64, retry: bool) -> Option<PathBuf> {
     // `poll_cf_hdrop` opens the one global Win32 clipboard; the reader thread
     // may be writing into it at the same moment — see `set_file_url` below.
     let _guard = wiredesk_core::clipboard_lock::hold();
 
     let current = wiredesk_core::file_clipboard::current_clipboard_seq() as i64;
-    if !clipboard_changed(last_change_count, current) {
+    if !clipboard_changed(last_change_count, current) && !retry {
         return None;
     }
     wiredesk_core::file_clipboard::poll_cf_hdrop()
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-pub fn poll_file_url(_last_change_count: &mut i64) -> Option<PathBuf> {
+pub fn poll_file_url(_last_change_count: &mut i64, _retry: bool) -> Option<PathBuf> {
     None
 }
 
@@ -443,7 +443,7 @@ mod tests {
         set_file_url(&tmp).expect("set_file_url");
 
         let mut count: i64 = 0;
-        let got = poll_file_url(&mut count).expect("poll_file_url");
+        let got = poll_file_url(&mut count, false).expect("poll_file_url");
         assert_eq!(got, tmp);
         let _ = std::fs::remove_file(&tmp);
     }
@@ -458,7 +458,7 @@ mod tests {
         // re-scan. Test runner must set up the multi-file pasteboard
         // state manually before invoking.
         let mut count: i64 = 0;
-        let got = poll_file_url(&mut count);
+        let got = poll_file_url(&mut count, false);
         // We can't guarantee what the user has on the pasteboard; this is
         // a smoke test for the no-panic / no-emit contract only.
         let _ = got;

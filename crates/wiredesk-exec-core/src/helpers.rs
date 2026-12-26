@@ -220,9 +220,13 @@ pub fn clean_stdout(buf: &str, uuid: &uuid::Uuid) -> String {
 /// onto unterminated `<cmd>` output (e.g. `head -c 800` on a JSON
 /// payload without trailing newline).
 pub fn parse_sentinel(line: &str, uuid: &uuid::Uuid) -> Option<i32> {
-    let prefix = format!("__WD_DONE_{uuid}__");
+    parse_sentinel_with_prefix(line, &format!("__WD_DONE_{uuid}__"))
+}
+
+/// Streaming callers already have the per-command marker.
+pub(crate) fn parse_sentinel_with_prefix(line: &str, prefix: &str) -> Option<i32> {
     let trimmed = line.trim();
-    let pos = trimmed.rfind(&prefix)?;
+    let pos = trimmed.rfind(prefix)?;
     let rest = &trimmed[pos + prefix.len()..];
     let end = rest
         .find(|c: char| !c.is_ascii_digit() && c != '-')

@@ -28,6 +28,9 @@ mod monitor;
 mod restart;
 mod shell_channel;
 mod status_bar;
+#[cfg(test)]
+#[path = "../../test-support/trace.rs"]
+mod test_trace;
 
 use std::sync::atomic::AtomicU64;
 use std::sync::mpsc;
@@ -68,6 +71,73 @@ pub struct Args {
 fn cli_defaults_match_platform_config() {
     let args = Args::try_parse_from(["wiredesk-client"]).unwrap();
     assert_eq!(args.port, ClientConfig::default().port);
+}
+
+/// Native hooks consume the capture/fullscreen shortcuts, so winit may
+/// never see an input event. Wake egui after queuing the shortcut, outside
+/// the low-level hook (which must never wait for the UI lock).
+fn tap_event_channel(
+    ui: Arc<std::sync::OnceLock<egui::Context>>,
+) -> (
+    mpsc::Sender<keyboard_tap::TapEvent>,
+    mpsc::Receiver<keyboard_tap::TapEvent>,
+) {
+    let (hook_tx, hook_rx) = mpsc::channel();
+    let (ui_tx, ui_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for event in hook_rx {
+            if ui_tx.send(event).is_err() {
+                break;
+            }
+            if let Some(ctx) = ui.get() {
+                ctx.request_repaint();
+            }
+        }
+    });
+    (hook_tx, ui_rx)
+}
+
+#[test]
+fn tap_events_wake_egui_and_preserve_order_across_startup() {
+    use keyboard_tap::TapEvent;
+    let ui = Arc::new(std::sync::OnceLock::new());
+    let (tx, rx) = tap_event_channel(ui.clone());
+    let timeout = Duration::from_secs(3);
+    tx.send(TapEvent::EngageCapture).unwrap();
+    assert_eq!(rx.recv_timeout(timeout).unwrap(), TapEvent::EngageCapture);
+    drop(tx);
+    assert_eq!(
+        rx.recv_timeout(timeout),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    );
+    let (tx, rx) = tap_event_channel(ui.clone());
+    let ctx = egui::Context::default();
+    for _ in 0..4 {
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+    }
+    let (wake, notice) = mpsc::channel();
+    ctx.set_request_repaint_callback(move |info| {
+        let _ = wake.send(info.delay);
+    });
+    assert!(ui.set(ctx).is_ok());
+    tx.send(TapEvent::ReleaseCapture).unwrap();
+    assert_eq!(notice.recv_timeout(timeout).unwrap(), Duration::ZERO);
+    assert_eq!(rx.try_recv().unwrap(), TapEvent::ReleaseCapture);
+    tx.send(TapEvent::ToggleFullscreen).unwrap();
+    tx.send(TapEvent::ToggleDesktopFullscreen).unwrap();
+    drop(tx);
+    assert_eq!(
+        rx.recv_timeout(timeout).unwrap(),
+        TapEvent::ToggleFullscreen
+    );
+    assert_eq!(
+        rx.recv_timeout(timeout).unwrap(),
+        TapEvent::ToggleDesktopFullscreen
+    );
+    assert_eq!(
+        rx.recv_timeout(timeout),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    );
 }
 
 fn main() {
@@ -135,7 +205,6 @@ fn main() {
     // them out of the recovery path.
     let (events_tx, events_rx) = mpsc::channel();
     let (outgoing_tx, outgoing_rx) = mpsc::channel();
-    let (tap_events_tx, tap_events_rx) = mpsc::channel();
     // Reconnect-request channel + link-up flag drive the LinkSupervisor.
     // The UI thread pushes `()` here on every Disconnected event; the
     // supervisor reopens the transport (with backoff) and respawns the
@@ -239,7 +308,10 @@ fn main() {
 
     // LinkContext bundles every shared value the reader/writer threads need
     // and that must survive a reconnect. The supervisor clones it per link.
+    let ui = Arc::new(std::sync::OnceLock::new());
+    let (tap_events_tx, tap_events_rx) = tap_event_channel(ui.clone());
     let link_ctx = link::LinkContext {
+        ui: ui.clone(),
         client_name: cfg.client_name.clone(),
         clipboard_state: clipboard_state.clone(),
         outgoing_progress: outgoing_progress.clone(),
@@ -286,7 +358,7 @@ fn main() {
     // Cmd+V via CGEventPost, which races against Mac→Host clipboard sync —
     // without deferral the synthesized paste lands on the previous
     // clipboard. The poll thread flips `outgoing_text_in_flight` true at
-    // the start of every text-send and clears it on the next tick;
+    // the start of every text-send and keeps it set for at least 200 ms;
     // meanwhile the tap shoves all synthetic combos through `synth_tx`,
     // and the dispatcher below drains the channel, waiting on the flag.
     let outgoing_text_in_flight = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -314,7 +386,7 @@ fn main() {
     );
 
     // Synthetic dispatcher thread — see comment above. Holds each combo
-    // while a clipboard sync is in flight (max 2 s), then waits a short
+    // while a clipboard sync is in flight (max 4 s), then waits a short
     // grace for Host to commit before emitting on the wire.
     {
         let outgoing_tx = outgoing_tx.clone();
@@ -424,6 +496,7 @@ fn main() {
         "WireDesk",
         options,
         Box::new(move |cc| {
+            let _ = ui.set(cc.egui_ctx.clone());
             // egui's `include_image!` macro emits an ImageSource that needs a
             // registered loader at runtime — without this call the heading
             // image just renders as an "unable to load image" placeholder.

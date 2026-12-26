@@ -77,23 +77,6 @@ impl ExecTransport for IpcExecTransport {
     }
 }
 
-/// How much of a `wd --exec` command line the INFO log keeps. Agent sessions
-/// routinely pass 4–7 KB base64 blobs — logging them whole bloated the file
-/// and copied every DB host, user and query into it. The full text stays in
-/// the caller's own shell history.
-const CMD_LOG_CHARS: usize = 160;
-
-/// Truncate `cmd` for logging on a char boundary (commands carry Cyrillic),
-/// appending the omitted length so a long one is still recognisable.
-fn abbreviate_cmd(cmd: &str) -> String {
-    let total = cmd.chars().count();
-    if total <= CMD_LOG_CHARS {
-        return format!("{cmd:?}");
-    }
-    let head: String = cmd.chars().take(CMD_LOG_CHARS).collect();
-    format!("{head:?}… (+{} chars)", total - CMD_LOG_CHARS)
-}
-
 /// Narrow the socket's directory to 0700. Best-effort: a failure is not
 /// fatal, the 0600 on the socket itself still applies a moment later.
 ///
@@ -260,7 +243,10 @@ fn dispatch_connection(
     let conn = match read_connect(&mut stream) {
         Ok(c) => c,
         Err(e) => {
-            log::warn!("IPC: read_connect failed: {e}; dropping connection");
+            log::warn!(
+                "IPC: read_connect failed ({:?}); dropping connection",
+                e.kind()
+            );
             return;
         }
     };
@@ -466,10 +452,12 @@ fn handle_connection(
     host_info: SharedHostInfo,
     link_up: Arc<AtomicBool>,
 ) {
+    // Even the first word of the command or the SSH alias can be sensitive.
     log::info!(
-        "IPC handler: cmd={} ssh={:?} timeout={}s",
-        abbreviate_cmd(&req.cmd),
-        req.ssh,
+        "IPC handler: cmd_bytes={} ssh={} compress={} timeout={}s",
+        req.cmd.len(),
+        req.ssh.is_some(),
+        req.compress,
         req.timeout_secs
     );
 
@@ -661,32 +649,7 @@ fn handle_connection(
     // already disconnected — that's fine, we still complete cleanly
     // so the inflight guard unlocks.
     let sentinel_seen = result.is_ok();
-    let final_frame = match result {
-        Ok(code) => {
-            log::info!("IPC handler: exit code {code}");
-            IpcResponse::Exit(code)
-        }
-        Err(ExecError::Timeout(_buf)) => {
-            log::warn!(
-                "IPC handler: timeout after {}s (no sentinel from host)",
-                req.timeout_secs
-            );
-            IpcResponse::Exit(124)
-        }
-        Err(ExecError::Transport(m)) => {
-            log::warn!("IPC handler: transport error: {m}");
-            IpcResponse::Error(m)
-        }
-        Err(ExecError::Closed) => {
-            log::warn!("IPC handler: transport closed (reader thread gone?)");
-            IpcResponse::Error("transport closed".into())
-        }
-        Err(ExecError::CompressionFailed(m)) => {
-            log::warn!("IPC handler: --compress decode failed: {m}");
-            IpcResponse::Error(format!("compression failed: {m}"))
-        }
-    };
-
+    let final_frame = final_response(result, req.timeout_secs);
     let _ = write_response(&mut stream, &final_frame);
 
     // Close the shell on the host so the next IPC handler can ShellOpen
@@ -697,6 +660,40 @@ fn handle_connection(
         log::warn!("IPC: failed to send ShellClose: {e}");
     }
 
+    drain_after_run(&mut transport, sentinel_seen);
+}
+
+/// Keep diagnostics in the caller's response. Transport and decoder errors
+/// may contain arbitrary fragments of command output.
+fn final_response(result: Result<i32, ExecError>, timeout_secs: u64) -> IpcResponse {
+    match result {
+        Ok(code) => {
+            log::info!("IPC handler: exit code {code}");
+            IpcResponse::Exit(code)
+        }
+        Err(ExecError::Timeout(_buf)) => {
+            log::warn!(
+                "IPC handler: timeout after {}s (no sentinel from host)",
+                timeout_secs
+            );
+            IpcResponse::Exit(124)
+        }
+        Err(ExecError::Transport(m)) => {
+            log::warn!("IPC handler: transport error");
+            IpcResponse::Error(m)
+        }
+        Err(ExecError::Closed) => {
+            log::warn!("IPC handler: transport closed (reader thread gone?)");
+            IpcResponse::Error("transport closed".into())
+        }
+        Err(ExecError::CompressionFailed(m)) => {
+            log::warn!("IPC handler: --compress decode failed");
+            IpcResponse::Error(format!("compression failed: {m}"))
+        }
+    }
+}
+
+fn drain_after_run(transport: &mut IpcExecTransport, sentinel_seen: bool) {
     // Post-run drain: hold `single_inflight` until the wire goes idle (or
     // host confirms ShellExit, whichever comes first). Without this the
     // next IPC handler's ShellOpen lands on a wire still saturated with
@@ -954,12 +951,15 @@ fn handle_interactive_connection(
         Ok(other) => {
             log::warn!(
                 "IPC interactive: expected Hello first, got {:?}; aborting",
-                other.message
+                other.message.msg_type()
             );
             return;
         }
         Err(e) => {
-            log::info!("IPC interactive: no Hello within handshake window: {e}; aborting");
+            log::info!(
+                "IPC interactive: no Hello within handshake window ({:?}); aborting",
+                e.kind()
+            );
             return;
         }
     }
@@ -2515,24 +2515,61 @@ mod tests {
     }
 
     #[test]
-    fn abbreviate_cmd_keeps_short_commands_whole() {
-        assert_eq!(abbreviate_cmd("Get-ChildItem"), "\"Get-ChildItem\"");
+    fn exec_logs_only_metadata_even_for_failed_or_ssh_requests() {
+        let logs = crate::test_trace::capture(|| {
+            for ssh in [None, Some("PRIVATE_ALIAS")] {
+                let (stream, _peer) = UnixStream::pair().unwrap();
+                let cmd = "PRIVATE_COMMAND 🚋".repeat(300);
+                let req = IpcRequest {
+                    cmd: cmd.clone(),
+                    ssh: ssh.map(str::to_owned),
+                    compress: false,
+                    timeout_secs: 5,
+                };
+                let (outgoing_tx, _rx) = mpsc::channel();
+                handle_connection(
+                    stream,
+                    req,
+                    outgoing_tx,
+                    ShellSlots::new(),
+                    new_shared_owner(),
+                    Arc::new(Mutex::new(())),
+                    populated_host_info(),
+                    Arc::new(AtomicBool::new(false)),
+                );
+
+                // Replay events without executing a command or connecting to SSH.
+                let (tx, rx) = mpsc::channel();
+                let (outgoing_tx, _packets) = mpsc::channel();
+                let mut transport = IpcExecTransport { outgoing_tx, rx };
+                tx.send(ExecEvent::HostError("PRIVATE_ERROR".into()))
+                    .unwrap();
+                tx.send(ExecEvent::ShellOutput(b"PRIVATE_OUTPUT\n".to_vec()))
+                    .unwrap();
+                tx.send(ExecEvent::ShellExit(0)).unwrap();
+                let code =
+                    wiredesk_exec_core::run_oneshot(&mut transport, &cmd, ssh, 5, false, |_| {});
+                assert_eq!(code.unwrap(), 0);
+            }
+        });
+        assert!(logs.contains("cmd_bytes=") && logs.contains("ssh=true"));
+        assert!(logs.contains("[exec] line") && logs.contains("recv host error"));
+        assert!(!logs.contains("PRIVATE_"));
     }
 
     #[test]
-    fn abbreviate_cmd_truncates_long_commands_with_remainder() {
-        let cmd = "x".repeat(CMD_LOG_CHARS + 40);
-        let out = abbreviate_cmd(&cmd);
-        assert!(out.starts_with(&format!("\"{}\"", "x".repeat(CMD_LOG_CHARS))));
-        assert!(out.ends_with("… (+40 chars)"), "got {out}");
-    }
-
-    #[test]
-    fn abbreviate_cmd_cuts_on_char_boundary() {
-        // Cyrillic is two bytes per char; a byte-indexed slice would panic.
-        let cmd = "ж".repeat(CMD_LOG_CHARS + 3);
-        let out = abbreviate_cmd(&cmd);
-        assert!(out.ends_with("… (+3 chars)"), "got {out}");
-        assert_eq!(out.matches('ж').count(), CMD_LOG_CHARS);
+    fn exec_errors_reach_the_caller_but_not_the_log() {
+        let logs = crate::test_trace::capture(|| {
+            for error in [
+                ExecError::Transport("PRIVATE_TRANSPORT".into()),
+                ExecError::CompressionFailed("PRIVATE_DECODER".into()),
+            ] {
+                assert!(
+                    matches!(final_response(Err(error), 1), IpcResponse::Error(m) if m.contains("PRIVATE_"))
+                );
+            }
+        });
+        assert!(logs.contains("transport error") && logs.contains("decode failed"));
+        assert!(!logs.contains("PRIVATE_"));
     }
 }

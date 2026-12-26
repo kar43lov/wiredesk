@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use crate::helpers::{
     decode_compressed_stream, extract_compressed_rc, format_command, format_compressed_command,
-    is_powershell_continuation, is_powershell_prompt, is_remote_prompt, parse_ready,
-    parse_sentinel, strip_ansi,
+    is_powershell_continuation, is_powershell_prompt, is_remote_prompt, parse_sentinel_with_prefix,
+    strip_ansi,
 };
 use crate::transport::ExecTransport;
 use crate::types::{ExecError, ExecEvent, OneShotState, ShellKind};
@@ -118,13 +118,16 @@ where
     } else {
         format_command(&uuid, target_kind, cmd)
     };
-    log::debug!("[exec] uuid={uuid} kind={target_kind:?} compress={compress} payload={payload:?}");
+    log::debug!(
+        "[exec] kind={target_kind:?} compress={compress} payload_bytes={}",
+        payload.len()
+    );
 
     // SSH path: hop first, wait for *remote* prompt before sending payload.
     // PS path: pipe-mode reads stdin line-by-line, no need to sync.
     let mut state = if let Some(alias) = ssh {
         let ssh_cmd = format!("ssh -tt {alias}\n");
-        log::debug!("[exec] ssh hop: {ssh_cmd:?}");
+        log::debug!("[exec] starting SSH hop");
         transport.send_input(ssh_cmd.as_bytes())?;
         OneShotState::AwaitingRemotePrompt
     } else {
@@ -225,7 +228,7 @@ where
                 return Ok(code);
             }
             ExecEvent::HostError(msg) => {
-                log::debug!("[exec] recv host Error msg={msg:?}");
+                log::debug!("[exec] recv host error ({} bytes)", msg.len());
             }
             ExecEvent::Idle => {
                 // No data this tick — re-check timeout via outer loop.
@@ -240,17 +243,22 @@ where
         // `-NoNewline`, a binary dump — would otherwise be rescanned from the
         // front on every packet, which is quadratic in the size of the
         // output and turns into a hang rather than a slow command.
-        // `scanned` is always `pending.len()` from a previous pass, and
-        // `pending` only ever grows by whole characters (`Utf8Stream`), so
-        // slicing at it cannot land inside one.
+        // On entry, scanned is the length of the previous partial line.
+        // consumed starts at zero: the first complete line includes that
+        // partial prefix. Both offsets stay on UTF-8 character boundaries.
+        let mut consumed = 0;
+        let mut normalized = String::new();
         while let Some(rel) = pending[scanned..].find('\n') {
             let nl_idx = scanned + rel;
-            scanned = 0;
-            let raw_line = pending[..nl_idx].to_string();
-            let consume = nl_idx + 1;
-            pending.drain(..consume);
+            let raw_line = &pending[consumed..nl_idx];
+            let with_lf = &pending.as_bytes()[consumed..=nl_idx];
+            consumed = nl_idx + 1;
+            scanned = consumed;
             let line = raw_line.trim_end_matches('\r');
-            log::trace!("[exec] line state={state:?} phase={phase:?}: {line:?}");
+            log::trace!(
+                "[exec] line state={state:?} phase={phase:?} bytes={}",
+                line.len()
+            );
 
             match state {
                 OneShotState::AwaitingRemotePrompt => {
@@ -284,8 +292,12 @@ where
                     //
                     // `is_echo_line` still guards the rest: an echo can
                     // also arrive *after* READY on paths that mirror input.
-                    if phase == Phase::Streaming && !is_echo_line(line) {
-                        if let Some(code) = parse_sentinel(line, &uuid) {
+                    // DONE is the shorter marker. Ordinary short output
+                    // needs neither a UUID search nor an echo check.
+                    let may_have_marker = line.len() >= prefix.len() && line.contains("__WD_");
+                    let echo = may_have_marker && is_echo_line(line);
+                    if phase == Phase::Streaming && may_have_marker && !echo {
+                        if let Some(code) = parse_sentinel_with_prefix(line, &prefix) {
                             if let Some(pos) = line.rfind(&prefix) {
                                 if pos > 0 {
                                     let pre = line[..pos].trim_end_matches('\r');
@@ -324,7 +336,7 @@ where
                     // already Streaming and it would otherwise be printed
                     // as output or poison the base64 buffer; on the Bash
                     // path it is the Mute→Streaming trigger below.
-                    if parse_ready(line, &uuid) {
+                    if may_have_marker && line.trim() == ready_echo {
                         phase = Phase::Streaming;
                         // Drop the READY line itself in every phase.
                     } else if phase == Phase::Mute {
@@ -342,9 +354,7 @@ where
                         // this path produces; anything else falls through
                         // and is emitted, because it may be the command's
                         // own stderr arriving early.
-                    } else if (is_powershell_prompt(line) || is_remote_prompt(line))
-                        && !is_echo_line(line)
-                    {
+                    } else if (is_powershell_prompt(line) || is_remote_prompt(line)) && !echo {
                         // Already Streaming (PS path) and we hit a
                         // stale prompt: swallow it. Matches pre-rewrite
                         // `clean_stdout` which used `rposition` on the
@@ -352,18 +362,22 @@ where
                         // affect SSH path because there phase is Mute
                         // until READY; any prompt arriving in Streaming
                         // would be unusual but harmless to drop.
-                    } else if !is_echo_line(line) {
+                    } else if !echo {
                         if compress {
                             if looks_like_base64(line) {
                                 compress_buf.push_str(line.trim());
                                 compress_buf.push('\n');
                             }
                             // else: drop noise (stray PS error, banner, ...)
+                        } else if line.len() == raw_line.len() {
+                            on_chunk(with_lf);
                         } else {
-                            let mut chunk = String::with_capacity(line.len() + 1);
-                            chunk.push_str(line);
-                            chunk.push('\n');
-                            on_chunk(chunk.as_bytes());
+                            // Reuse storage for CRLF normalization within a
+                            // packet, preserving one callback per line.
+                            normalized.clear();
+                            normalized.push_str(line);
+                            normalized.push('\n');
+                            on_chunk(normalized.as_bytes());
                         }
                     }
                 }
@@ -372,6 +386,10 @@ where
 
         // Everything still in `pending` has been looked at and holds no
         // newline; the next pass starts after it.
+        // Shift the incomplete tail once per packet, not once per line.
+        if consumed != 0 {
+            pending.drain(..consumed);
+        }
         scanned = pending.len();
 
         // Remote prompts can arrive WITHOUT a trailing newline (bash/zsh
@@ -471,6 +489,29 @@ mod tests {
             .expect("run_oneshot");
         assert_eq!(code, 0);
         assert_eq!(String::from_utf8(got).expect("utf-8"), format!("{body}\n"));
+    }
+
+    #[test]
+    fn line_callbacks_are_identical_across_packet_and_utf8_boundaries() {
+        let expected = ["один\n", "\n", "two\n", "🧭\n", "tail\n"].map(|s| s.as_bytes().to_vec());
+        for width in [1, 2, 3, 5, 8, 17, 51, 52, 53, 4096] {
+            let mut host = ScriptedHost::new(move |uuid| {
+                format!(
+                    "__WD_READY_{uuid}__\r\nодин\n\r\ntwo\r\r\n🧭\ntail__WD_DONE_{uuid}__17\r\n"
+                )
+                .as_bytes()
+                .chunks(width)
+                .map(<[u8]>::to_vec)
+                .collect()
+            });
+            let mut chunks = Vec::new();
+            let rc = run_oneshot(&mut host, "ignored", None, 5, false, |s| {
+                chunks.push(s.to_vec())
+            })
+            .unwrap();
+            assert_eq!(rc, 17, "packet size {width}");
+            assert_eq!(chunks, expected, "packet size {width}");
+        }
     }
 
     #[test]

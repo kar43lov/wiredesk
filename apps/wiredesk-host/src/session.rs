@@ -844,10 +844,10 @@ impl<T: Transport, I: InputInjector> Session<T, I> {
         if self.warm.as_ref().is_some_and(|(argv, _)| *argv == want) {
             let (_, proc) = self.warm.take().expect("checked just above");
             let dropped = proc.drain_pending();
-            log::info!("opening shell '{requested}' (pre-warmed, {dropped} stale chunks dropped)");
+            log::info!("opening shell (pre-warmed, {dropped} stale chunks dropped)");
             return Ok(proc);
         }
-        log::info!("opening shell '{requested}'");
+        log::info!("opening shell");
         ShellProcess::spawn(requested, None)
     }
 
@@ -1018,7 +1018,7 @@ impl<T: Transport, I: InputInjector> Session<T, I> {
                             self.warm_up();
                         }
                         Err(e) => {
-                            log::error!("failed to spawn shell: {e}");
+                            log::error!("failed to spawn shell");
                             self.send(Message::Error {
                                 code: ERR_SHELL_SPAWN,
                                 msg: format!("shell spawn: {e}"),
@@ -1039,11 +1039,11 @@ impl<T: Transport, I: InputInjector> Session<T, I> {
                         msg: "shell already open".into(),
                     })?;
                 } else {
-                    log::info!("opening pty shell '{shell}' ({cols}x{rows}, legacy=true)");
+                    log::info!("opening pty shell ({cols}x{rows}, legacy=true)");
                     match ShellProcess::spawn(shell, Some((*cols, *rows))) {
                         Ok(proc) => self.pty = Some(PtySlot { proc, legacy: true }),
                         Err(e) => {
-                            log::error!("failed to spawn pty shell: {e}");
+                            log::error!("failed to spawn pty shell");
                             self.send(Message::Error {
                                 code: ERR_SHELL_SPAWN,
                                 msg: format!("pty shell spawn: {e}"),
@@ -1063,7 +1063,7 @@ impl<T: Transport, I: InputInjector> Session<T, I> {
                         msg: "pty shell already open".into(),
                     })?;
                 } else {
-                    log::info!("opening pty shell '{shell}' ({cols}x{rows}, legacy=false)");
+                    log::info!("opening pty shell ({cols}x{rows}, legacy=false)");
                     match ShellProcess::spawn(shell, Some((*cols, *rows))) {
                         Ok(proc) => {
                             self.pty = Some(PtySlot {
@@ -1074,7 +1074,7 @@ impl<T: Transport, I: InputInjector> Session<T, I> {
                             self.note_pty_activity();
                         }
                         Err(e) => {
-                            log::error!("failed to spawn pty shell: {e}");
+                            log::error!("failed to spawn pty shell");
                             self.send(Message::Error {
                                 code: ERR_PTY_SPAWN,
                                 msg: format!("pty shell spawn: {e}"),
@@ -1220,7 +1220,7 @@ impl<T: Transport, I: InputInjector> Session<T, I> {
             }
 
             (state, msg) => {
-                log::debug!("ignored {msg:?} in state {state:?}");
+                log::debug!("ignored {:?} in state {state:?}", msg.msg_type());
             }
         }
         Ok(())
@@ -1238,6 +1238,34 @@ mod tests {
         let injector = MockInjector::default();
         let session = Session::new(host_transport, injector, "test-host".into(), 1920, 1080);
         (session, client_transport)
+    }
+
+    #[test]
+    fn shell_request_logs_exclude_payloads_before_and_after_handshake() {
+        let (mut session, mut client) = setup();
+        let request = || {
+            Packet::new(
+                Message::ShellOpen {
+                    // Embedded NUL makes this an invalid executable on both platforms.
+                    shell: "PRIVATE_SHELL\0".into(),
+                },
+                1,
+            )
+        };
+        let logs = crate::test_trace::capture(|| {
+            session.handle_packet(request()).unwrap();
+            connect(&mut session, &mut client);
+            session.handle_packet(request()).unwrap();
+        });
+        assert!(logs.contains("ignored ShellOpen") && logs.contains("failed to spawn shell"));
+        assert!(!logs.contains("PRIVATE_"));
+        assert!(matches!(
+            client.recv().unwrap().message,
+            Message::Error {
+                code: ERR_SHELL_SPAWN,
+                ..
+            }
+        ));
     }
 
     /// Hello → HelloAck, leaving the session `Connected` so a test can reach

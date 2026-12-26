@@ -10,13 +10,12 @@ thiserror.workspace = true
 log.workspace = true
 serialport.workspace = true
 
-# Bluetooth LE transport — async runtime + UUID + futures (cross-platform).
+# Bluetooth LE transport — async runtime + UUID (cross-platform).
 tokio = { workspace = true }
-async-trait = { workspace = true }
-futures = { workspace = true }
 uuid = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+futures = { workspace = true }
 btleplug = { workspace = true }
 # RFCOMM client on IOBluetooth (objc2 0.6 line — independent of the client
 # app's objc2 0.5 bindings, both coexist in the lock).

@@ -3,9 +3,10 @@
 //! Symmetric with the Mac client: poll local clipboard, push changes to the
 //! peer as ClipOffer + ClipChunks; reassemble incoming and write to local.
 //!
-//! Supports two formats over the existing `ClipOffer.format` field:
+//! Supports three formats over the existing `ClipOffer.format` field:
 //!   - `FORMAT_TEXT_UTF8` (0) — UTF-8 text (256 KB cap).
-//!   - `FORMAT_PNG_IMAGE` (1) — PNG-encoded RGBA image (1 MB encoded cap).
+//!   - `FORMAT_PNG_IMAGE` (1) — PNG-encoded RGBA image (20 MB encoded cap).
+//!   - `FORMAT_FILE` — a single file (20 MB content cap).
 //!
 //! Single-threaded: invoked from the Session tick loop, so the dedup state
 //! doesn't need synchronisation (unlike the Mac side which polls in a
@@ -47,21 +48,117 @@ fn locked_get_image(
 }
 
 #[allow(clippy::disallowed_methods)] // the blessed call site
-fn locked_set_text(clip: &mut arboard::Clipboard, text: String) -> Result<(), arboard::Error> {
+fn locked_set_text(clip: &mut arboard::Clipboard, text: String) -> Result<u32, arboard::Error> {
     let _guard = wiredesk_core::clipboard_lock::hold();
-    clip.set_text(text)
+    clip.set_text(text)?;
+    Ok(clipboard_files::current_clipboard_seq())
 }
 
 #[allow(clippy::disallowed_methods)] // the blessed call site
 fn locked_set_image(
     clip: &mut arboard::Clipboard,
     img: arboard::ImageData<'_>,
-) -> Result<(), arboard::Error> {
+) -> Result<u32, arboard::Error> {
     let _guard = wiredesk_core::clipboard_lock::hold();
-    clip.set_image(img)
+    clip.set_image(img)?;
+    Ok(clipboard_files::current_clipboard_seq())
 }
 
+fn locked_file_path() -> Option<PathBuf> {
+    let _guard = wiredesk_core::clipboard_lock::hold();
+    clipboard_files::poll_cf_hdrop()
+}
+
+#[cfg(all(target_os = "windows", not(test)))]
+fn locked_set_file(
+    path: &std::path::Path,
+) -> Result<Option<u32>, clipboard_files::FileClipboardError> {
+    let _guard = wiredesk_core::clipboard_lock::hold();
+    clipboard_files::set_cf_hdrop(path)?;
+    // The lock serializes this process only. Do not mark a racing Explorer
+    // copy as delivered. If verification fails the content hash still
+    // prevents an echo, and the next poll can see a user's new file.
+    let seq = clipboard_files::current_clipboard_seq();
+    Ok((seq != 0
+        && clipboard_files::poll_cf_hdrop().as_deref() == Some(path)
+        && clipboard_files::current_clipboard_seq() == seq)
+        .then_some(seq))
+}
+
+const CHANGE_POLL: Duration = Duration::from_millis(40);
 const CLIP_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Check the Windows generation before opening the clipboard. A full read
+/// still happens at the previous cadence for delayed rendering, resets and
+/// platforms without a usable sequence number.
+struct PollSchedule {
+    last_check: Instant,
+    last_read: Instant,
+    observed: u32,
+    file_sequence: u32,
+    retry: Option<u32>,
+}
+
+impl PollSchedule {
+    fn new(now: Instant, sequence: u32) -> Self {
+        Self {
+            last_check: now,
+            last_read: now,
+            observed: sequence,
+            file_sequence: sequence,
+            retry: None,
+        }
+    }
+
+    fn written(&mut self, sequence: u32) {
+        self.observed = sequence;
+        self.retry = None;
+    }
+
+    fn due(&mut self, now: Instant, read_sequence: impl FnOnce() -> u32) -> Option<(u32, bool)> {
+        let full = now.duration_since(self.last_read) >= CLIP_POLL_INTERVAL;
+        if !full && now.duration_since(self.last_check) < CHANGE_POLL {
+            return None;
+        }
+        self.last_check = now;
+        let seq = read_sequence();
+        let changed = seq != 0 && seq != self.observed;
+        if !full && !changed && self.retry != Some(seq) {
+            return None;
+        }
+        self.last_read = now;
+        if seq != 0 {
+            self.observed = seq;
+        }
+        // Consume before reading: a successful text/image read can return
+        // without ever reaching the file branch.
+        let retry = self.retry.take() == Some(seq);
+        Some((seq, retry))
+    }
+
+    /// Called only if neither text nor an image was readable. A new
+    /// generation can be visible while the owner still holds the clipboard.
+    /// Keep it eligible until the next check, then retire it even on failure.
+    fn probe_file(
+        &mut self,
+        seq: u32,
+        retry: bool,
+        probe: impl FnOnce() -> Option<PathBuf>,
+    ) -> Option<PathBuf> {
+        if seq == 0 || seq == self.file_sequence {
+            return None;
+        }
+        let path = probe();
+        if path.is_none() && !retry {
+            self.retry = Some(seq);
+        } else {
+            self.file_sequence = seq;
+            self.retry = None;
+        }
+        path
+    }
+}
+
 /// Per-chunk byte cap: everything a `ClipChunk` can carry.
 ///
 /// The payload of that message is the 2-byte chunk index followed by the
@@ -484,7 +581,7 @@ fn stamp_initial(
 pub struct ClipboardSync {
     clip: Option<arboard::Clipboard>,
     last: LastKind,
-    last_poll: Instant,
+    schedule: PollSchedule,
 
     // Reassembly state for incoming offers.
     expected_len: u32,
@@ -536,15 +633,6 @@ pub struct ClipboardSync {
     /// abort) can remove a partially-written file rather than leaving stale
     /// fragments in the cache. Cleared after a successful commit_file.
     in_flight_file_path: Option<PathBuf>,
-    /// Last observed Windows clipboard sequence number (see
-    /// `clipboard_files::current_clipboard_seq`). The file-send probe only
-    /// runs when this changes — the Win equivalent of the Mac client's
-    /// `changeCount` gate. Without it the file branch (which no longer stamps
-    /// a sender-side dedup hash, so re-copy after a decline can retry) would
-    /// re-emit the same file every poll tick. Initialised to the current
-    /// sequence at construction so a clipboard untouched since startup isn't
-    /// treated as "changed".
-    last_clipboard_seq: u32,
 
     /// Test-only sink — captures the last successfully committed payload so
     /// unit tests can assert on outcomes without depending on a live arboard
@@ -606,11 +694,12 @@ impl ClipboardSync {
         // Win clipboard from a previous session (or from a foreign app).
         // Only the user's NEXT explicit Cmd+C produces a different hash
         // and triggers a real outbound sync.
-        let initial_last = stamp_initial(clip.as_mut(), clipboard_files::poll_cf_hdrop);
+        let sequence = clipboard_files::current_clipboard_seq();
+        let initial_last = stamp_initial(clip.as_mut(), locked_file_path);
         Self {
             clip,
             last: initial_last,
-            last_poll: Instant::now(),
+            schedule: PollSchedule::new(Instant::now(), sequence),
             expected_len: 0,
             expected_format: 0,
             received_total: 0,
@@ -624,7 +713,6 @@ impl ClipboardSync {
             receive_files,
             cache_dir_override: None,
             in_flight_file_path: None,
-            last_clipboard_seq: clipboard_files::current_clipboard_seq(),
             #[cfg(test)]
             last_committed: None,
         }
@@ -637,7 +725,7 @@ impl ClipboardSync {
         Self {
             clip: None,
             last: LastKind::None,
-            last_poll: Instant::now(),
+            schedule: PollSchedule::new(Instant::now(), 0),
             expected_len: 0,
             expected_format: 0,
             received_total: 0,
@@ -651,7 +739,6 @@ impl ClipboardSync {
             receive_files: Arc::new(AtomicBool::new(true)),
             cache_dir_override: None,
             in_flight_file_path: None,
-            last_clipboard_seq: 0,
             last_committed: None,
         }
     }
@@ -761,17 +848,18 @@ impl ClipboardSync {
     /// empty) drain that batch first — DO NOT probe the local clipboard
     /// again, otherwise a 4097-message image transfer would be
     /// interleaved with new offers spawning more chunks. Only after the
-    /// outbox empties does the next 500 ms poll-interval gate engage.
+    /// outbox empties does the next change-counter check run.
     pub fn poll(&mut self) -> Vec<Message> {
         if !self.pending_outbox.is_empty() {
             return self.drain_outbox();
         }
-        if self.last_poll.elapsed() < CLIP_POLL_INTERVAL {
-            return Vec::new();
-        }
-        self.last_poll = Instant::now();
-
         let Some(clip) = self.clip.as_mut() else {
+            return Vec::new();
+        };
+        let Some((seq, retry)) = self
+            .schedule
+            .due(Instant::now(), clipboard_files::current_clipboard_seq)
+        else {
             return Vec::new();
         };
 
@@ -906,13 +994,7 @@ impl ClipboardSync {
             // Mac→Host receive path still works: `commit_file` stamps
             // `LastKind::File(hash)` before writing CF_HDROP, and the
             // `matches_file_hash` check below consults that stamp.
-            let seq = clipboard_files::current_clipboard_seq();
-            if seq == self.last_clipboard_seq {
-                break 'file;
-            }
-            self.last_clipboard_seq = seq;
-
-            let path = match clipboard_files::poll_cf_hdrop() {
+            let path = match self.schedule.probe_file(seq, retry, locked_file_path) {
                 Some(p) => p,
                 None => break 'file,
             };
@@ -1126,6 +1208,7 @@ impl ClipboardSync {
         self.reset_reassembly();
         self.pending_outbox.clear();
         self.last = LastKind::None;
+        self.schedule.retry = None;
         // Drop sender-side overlay totals too: a session boundary should
         // wipe the "Sending X" string, not leave a stale 100% banner.
         self.outgoing_progress.store(0, Ordering::Relaxed);
@@ -1256,9 +1339,11 @@ impl ClipboardSync {
                 // re-send instead of suppressing forever.
                 let mut wrote_ok = self.clip.is_none(); // no backend (tests) → ok
                 if let Some(clip) = self.clip.as_mut() {
-                    match locked_set_text(clip, text.clone()) {
-                        Ok(()) => {
-                            log::debug!("clipboard: wrote {} bytes from client", text.len());
+                    let len = text.len();
+                    match locked_set_text(clip, text) {
+                        Ok(sequence) => {
+                            self.schedule.written(sequence);
+                            log::debug!("clipboard: wrote {len} bytes from client");
                             wrote_ok = true;
                         }
                         Err(e) => log::warn!("clipboard: set_text failed: {e}"),
@@ -1298,7 +1383,8 @@ impl ClipboardSync {
         let mut wrote_ok = self.clip.is_none();
         if let Some(clip) = self.clip.as_mut() {
             match locked_set_image(clip, img) {
-                Ok(()) => {
+                Ok(sequence) => {
+                    self.schedule.written(sequence);
                     log::debug!(
                         "clipboard: wrote image from client ({} encoded bytes)",
                         buf.len()
@@ -1392,8 +1478,12 @@ impl ClipboardSync {
         // (un-replaced) clipboard as "fresh" and re-emits it, creating a
         // bidirectional re-emit loop. Mirrors `commit_text` / `commit_image`.
         #[cfg(all(target_os = "windows", not(test)))]
-        let wrote_ok = match clipboard_files::set_cf_hdrop(&path) {
-            Ok(()) => {
+        let wrote_ok = match locked_set_file(&path) {
+            Ok(sequence) => {
+                if let Some(sequence) = sequence {
+                    self.schedule.written(sequence);
+                    self.schedule.file_sequence = sequence;
+                }
                 log::debug!(
                     "clipboard: wrote file {} ({} content bytes) from peer",
                     path.display(),
@@ -1488,6 +1578,74 @@ mod tests {
 
     /// The chunk size is derived from the protocol limit, so the derivation
     /// has to stay true: one full chunk must encode, one byte more must not.
+    #[test]
+    fn clipboard_poll_checks_the_generation_cheaply_and_keeps_a_backstop() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut schedule = PollSchedule::new(start, 5);
+        assert_eq!(schedule.due(at(39), || panic!("too early")), None);
+        assert_eq!(schedule.due(at(40), || 5), None);
+        assert_eq!(schedule.due(at(80), || 6), Some((6, false)));
+        assert_eq!(schedule.due(at(120), || 6), None);
+        assert_eq!(schedule.due(at(560), || 6), None);
+        assert_eq!(schedule.due(at(580), || 6), Some((6, false)));
+        assert_eq!(schedule.due(at(620), || 0), None);
+        assert_eq!(schedule.due(at(1080), || 0), Some((0, false)));
+        assert_eq!(schedule.due(at(1120), || 6), None);
+        assert_eq!(schedule.due(at(1160), || u32::MAX), Some((u32::MAX, false)));
+        assert_eq!(schedule.due(at(1200), || 1), Some((1, false)));
+    }
+
+    #[test]
+    fn incoming_write_skips_an_echo_but_not_the_next_local_copy() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut schedule = PollSchedule::new(start, 17);
+        schedule.written(18);
+        assert_eq!(schedule.due(at(40), || 18), None);
+        assert_eq!(schedule.due(at(80), || 19), Some((19, false)));
+        // Even a concurrent write observed at the tail of set_text only
+        // defers the next full read. It must not consume a file generation.
+        schedule.written(20);
+        assert_eq!(schedule.due(at(580), || 20), Some((20, false)));
+        let local = PathBuf::from("local.txt");
+        assert_eq!(
+            schedule.probe_file(20, false, || Some(local.clone())),
+            Some(local)
+        );
+    }
+
+    #[test]
+    fn locked_clipboard_retries_once_without_losing_or_duplicating_a_file() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut schedule = PollSchedule::new(start, 7);
+        let mut read = |ms, seq, ready: bool| {
+            let (n, retry) = schedule.due(at(ms), || seq).unwrap();
+            let file = schedule.probe_file(n, retry, || ready.then(|| PathBuf::from("doc.txt")));
+            (retry, file)
+        };
+        assert_eq!(read(40, 8, false), (false, None));
+        assert_eq!(read(80, 8, true), (true, Some("doc.txt".into())));
+        assert_eq!(read(580, 8, true), (false, None));
+        // Declined transfers can still be retried by copying the file again.
+        assert_eq!(read(620, 9, true), (false, Some("doc.txt".into())));
+        assert_eq!(read(660, 10, false), (false, None));
+        assert_eq!(read(700, 11, false), (false, None));
+        assert_eq!(read(740, 11, false), (true, None));
+        assert_eq!(schedule.due(at(780), || 11), None);
+    }
+
+    #[test]
+    fn text_on_the_second_attempt_consumes_the_retry_without_a_file_probe() {
+        let start = Instant::now();
+        let mut schedule = PollSchedule::new(start, 1);
+        assert_eq!(schedule.due(start + CHANGE_POLL, || 2), Some((2, false)));
+        assert_eq!(schedule.probe_file(2, false, || None), None);
+        assert_eq!(schedule.due(start + CHANGE_POLL * 2, || 2), Some((2, true)));
+        assert_eq!(schedule.due(start + CHANGE_POLL * 3, || 2), None);
+    }
+
     #[test]
     fn a_full_chunk_is_the_largest_a_clip_chunk_can_carry() {
         use wiredesk_protocol::packet::{Packet, MAX_PAYLOAD};
