@@ -53,6 +53,14 @@ enum Phase {
 /// in memory beside the stream that is being written out anyway.
 const TIMEOUT_LOG_TAIL: usize = 8 * 1024;
 
+fn emit_compressed(input: &str, on_chunk: &mut impl FnMut(&[u8])) -> Result<i32, ExecError> {
+    let (clean, code) = extract_compressed_rc(decode_compressed_stream(input)?);
+    if !clean.is_empty() {
+        on_chunk(&clean);
+    }
+    Ok(code)
+}
+
 /// Append `text`, keeping at most `cap` bytes of the tail.
 ///
 /// Cutting a `String` by byte offset panics unless the offset is a character
@@ -82,7 +90,7 @@ fn push_bounded_tail(buf: &mut String, text: &str, cap: usize) {
 /// In `compress=true` mode the streaming property is intentionally
 /// dropped: post-READY lines (and any pre-sentinel unterminated tail)
 /// are accumulated into a single base64 buffer and decoded on
-/// sentinel-detect. The caller's callback is then invoked **once**
+/// sentinel-detect or an explicit PowerShell exit. The caller's callback is then invoked **once**
 /// with the decompressed bytes. Trade-off: latency vs throughput;
 /// opt-in via the flag.
 ///
@@ -225,6 +233,24 @@ where
             }
             ExecEvent::ShellExit(code) => {
                 log::debug!("[exec] recv ShellExit code={code} — host shell died");
+                if target_kind == ShellKind::PowerShell && phase == Phase::Streaming {
+                    // Explicit exit skips DONE. A finally block can still
+                    // flush output, but LASTEXITCODE there may be stale.
+                    // Only ShellExit carries the status of this exit.
+                    pending.push_str(&utf8.finish());
+                    let tail = pending.trim_end_matches('\r');
+                    if compress {
+                        if looks_like_base64(tail) {
+                            compress_buf.push_str(tail.trim());
+                        }
+                        emit_compressed(&compress_buf, &mut on_chunk)?;
+                    } else if !tail.is_empty() && !is_echo_line(tail) && !is_powershell_prompt(tail)
+                    {
+                        pending.truncate(tail.len());
+                        pending.push('\n');
+                        on_chunk(pending.as_bytes());
+                    }
+                }
                 return Ok(code);
             }
             ExecEvent::HostError(msg) => {
@@ -315,16 +341,13 @@ where
                                     }
                                 }
                             }
-                            if compress && !compress_buf.is_empty() {
-                                let decoded = decode_compressed_stream(&compress_buf)?;
-                                let (clean, in_band_rc) = extract_compressed_rc(decoded);
-                                if !clean.is_empty() {
-                                    on_chunk(&clean);
-                                }
-                                // In compress mode the sentinel rc is always 0
-                                // (set by the wrapper); the real rc is the
-                                // in-band marker we just extracted.
-                                return Ok(in_band_rc);
+                            if compress
+                                && (target_kind == ShellKind::PowerShell
+                                    || !compress_buf.is_empty())
+                            {
+                                // DONE carries zero. The real status is in-band.
+                                // Even empty PowerShell output has a gzip member.
+                                return emit_compressed(&compress_buf, &mut on_chunk);
                             }
                             return Ok(code);
                         }
@@ -364,7 +387,9 @@ where
                         // would be unusual but harmless to drop.
                     } else if !echo {
                         if compress {
-                            if looks_like_base64(line) {
+                            // Even an entirely alphanumeric banner before
+                            // READY cannot belong to the compressed payload.
+                            if phase == Phase::Streaming && looks_like_base64(line) {
                                 compress_buf.push_str(line.trim());
                                 compress_buf.push('\n');
                             }
@@ -431,6 +456,7 @@ mod tests {
     struct ScriptedHost {
         queued: std::collections::VecDeque<ExecEvent>,
         reply: ReplyFn,
+        exit_code: Option<i32>,
     }
 
     impl ScriptedHost {
@@ -438,7 +464,13 @@ mod tests {
             Self {
                 queued: std::collections::VecDeque::new(),
                 reply: Box::new(reply),
+                exit_code: None,
             }
+        }
+
+        fn exiting(mut self, code: i32) -> Self {
+            self.exit_code = Some(code);
+            self
         }
     }
 
@@ -457,6 +489,9 @@ mod tests {
             let uuid = uuid_of(&payload);
             for chunk in (self.reply)(&uuid) {
                 self.queued.push_back(ExecEvent::ShellOutput(chunk));
+            }
+            if let Some(code) = self.exit_code {
+                self.queued.push_back(ExecEvent::ShellExit(code));
             }
             Ok(())
         }
@@ -1145,6 +1180,179 @@ mod tests {
             s, "{\"hits\":{\"total\":42}}\n",
             "unterminated prefix recovered, sentinel stripped"
         );
+    }
+
+    #[test]
+    fn powershell_exit_recovers_compressed_lines_and_uses_process_status() {
+        for code in [0, 23] {
+            let text = "one\n\nёж 🧭\n__WD_RC__11__\n";
+            let mut host = ScriptedHost::new(move |uuid| {
+                // In finally, LASTEXITCODE still belongs to the last native
+                // command. Only the subsequent process exit has the real code.
+                let encoded = make_compressed_b64_with_rc(text.as_bytes(), 17);
+                format!("NOISE\r\n__WD_READY_{uuid}__\r\n{encoded}\r\n")
+                    .as_bytes()
+                    .chunks(3)
+                    .map(<[u8]>::to_vec)
+                    .collect()
+            })
+            .exiting(code);
+            let mut chunks = Vec::new();
+            let rc = run_oneshot(&mut host, "exit", None, 2, true, |c| {
+                chunks.push(c.to_vec())
+            })
+            .unwrap();
+            assert_eq!(rc, code);
+            assert_eq!(chunks, [text.as_bytes()]);
+        }
+    }
+
+    #[test]
+    fn powershell_exit_never_publishes_invalid_compressed_data() {
+        for body in ["AAAA\r\n", "H4sIAAAA", "not a response!\n"] {
+            let mut host = ScriptedHost::new(move |uuid| {
+                vec![format!("__WD_READY_{uuid}__\r\n{body}").into_bytes()]
+            })
+            .exiting(0);
+            let result = run_oneshot(&mut host, "exit", None, 2, true, |_| panic!("bad output"));
+            assert!(
+                matches!(result, Err(ExecError::CompressionFailed(_))),
+                "{body:?} {result:?}"
+            );
+        }
+        // Even a command with empty stdout sends compressed status bytes.
+        // Seeing DONE without them must not turn a failed decode into rc=0.
+        let mut host = ScriptedHost::new(|id| {
+            vec![format!("__WD_READY_{id}__\r\n__WD_DONE_{id}__0\r\n").into_bytes()]
+        });
+        let result = run_oneshot(&mut host, "empty", None, 2, true, |_| panic!("bad output"));
+        assert!(matches!(result, Err(ExecError::CompressionFailed(_))));
+    }
+
+    #[test]
+    fn powershell_exit_flushes_only_a_real_unterminated_tail() {
+        let mut host = ScriptedHost::new(|uuid| {
+            format!("__WD_READY_{uuid}__\r\nfirst\r\nхвост 🧭")
+                .as_bytes()
+                .chunks(1)
+                .map(<[u8]>::to_vec)
+                .collect()
+        })
+        .exiting(5);
+        let mut chunks = Vec::new();
+        let rc = run_oneshot(&mut host, "exit 5", None, 2, false, |c| {
+            chunks.push(c.to_vec())
+        })
+        .unwrap();
+        assert_eq!(rc, 5);
+        assert_eq!(chunks, [b"first\n".as_slice(), "хвост 🧭\n".as_bytes()]);
+
+        for (tail, expected) in [(r"PS C:\> ", ""), ("cost: 5$", "cost: 5$\n")] {
+            let mut host =
+                ScriptedHost::new(
+                    move |id| vec![format!("__WD_READY_{id}__\n{tail}").into_bytes()],
+                )
+                .exiting(0);
+            let mut got = Vec::new();
+            run_oneshot(&mut host, "exit", None, 2, false, |c| {
+                got.extend_from_slice(c)
+            })
+            .unwrap();
+            assert_eq!(got, expected.as_bytes());
+        }
+
+        for compress in [false, true] {
+            let mut early = ScriptedHost::new(|_| vec![b"PS C:\\>".to_vec()]).exiting(-1);
+            let rc =
+                run_oneshot(&mut early, "exit", None, 2, compress, |_| panic!("noise")).unwrap();
+            assert_eq!(rc, -1);
+        }
+    }
+
+    // Exercise the generated wrapper on Windows PowerShell, including the
+    // case where exit unwinds the pipeline before it can print DONE.
+    #[cfg(windows)]
+    #[test]
+    fn powershell_exit_runs_through_the_real_compression_wrapper() {
+        use std::{
+            collections::VecDeque,
+            io::Write,
+            process::{Command, Stdio},
+        };
+
+        #[derive(Default)]
+        struct PowerShell(VecDeque<ExecEvent>);
+        impl ExecTransport for PowerShell {
+            fn send_input(&mut self, data: &[u8]) -> Result<(), ExecError> {
+                // Use the host's stdin path, including continuation prompts
+                // and echoed source. Keep these fixtures below a pipe buffer.
+                assert!(data.len() < 2048);
+                let mut child = Command::new("powershell.exe")
+                    .args(["-NoLogo", "-NoProfile", "-NoExit"])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let mut input = data.to_vec();
+                input.extend_from_slice(b"exit 91\n"); // only reached after DONE
+                child.stdin.take().unwrap().write_all(&input).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while child.try_wait().unwrap().is_none() {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        panic!("PowerShell did not exit");
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let output = child.wait_with_output().unwrap();
+                assert!(
+                    output.stderr.is_empty(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                self.0.extend(
+                    output
+                        .stdout
+                        .chunks(7)
+                        .map(|p| ExecEvent::ShellOutput(p.to_vec())),
+                );
+                self.0
+                    .push_back(ExecEvent::ShellExit(output.status.code().unwrap()));
+                Ok(())
+            }
+            fn recv_event(&mut self, _: Duration) -> Result<ExecEvent, ExecError> {
+                Ok(self.0.pop_front().expect("expected output or exit"))
+            }
+        }
+
+        for (command, text, status) in [
+            (
+                "'first'; ''; [char]::ConvertFromUtf32(0x1f9ed); exit 23",
+                "first\n\n🧭\n",
+                23,
+            ),
+            ("'first'; exit 0", "first\n", 0),
+            (
+                "'first'\nif ($true) {\n 'last'\n exit 23\n}",
+                "first\nlast\n",
+                23,
+            ),
+            ("'first'; throw 'test error'", "first\ntest error", 1),
+            ("'first'; cmd.exe /d /c exit 17", "first\n", 17),
+            ("'a' + [Environment]::NewLine + 'b'; ''", "a\nb\n\n", 0),
+            ("$null = 'empty'", "", 0),
+        ] {
+            let mut chunks = Vec::new();
+            let rc = run_oneshot(&mut PowerShell::default(), command, None, 5, true, |c| {
+                chunks.push(c.to_vec());
+            })
+            .unwrap();
+            assert_eq!(rc, status, "{command}");
+            assert_eq!(chunks.len(), usize::from(!text.is_empty()), "{command}");
+            assert_eq!(chunks.concat(), text.as_bytes(), "{command}");
+        }
     }
 
     /// Build a base64-of-gzip fixture with a trailing `__WD_RC__<rc>__`

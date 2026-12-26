@@ -68,7 +68,9 @@ wd --exec --ssh prod-box "docker logs --tail 5000 app.main 2>&1"
 wd --exec --compress --ssh prod-box "docker logs --tail 5000 app.main 2>&1"
 ```
 
-Сжимает stdout на host'е (gzip+base64), разворачивает на Mac. Stdout байт-в-байт идентичен non-compress версии — pipe-friendly работает: `wd --exec --compress --ssh prod 'docker logs ...' | grep ERROR | head -20`.
+Хост сжимает текст через gzip и передаёт его в base64. Клиент распаковывает ответ целиком. В режиме PowerShell строки заканчиваются LF, как и без сжатия. Для получения первых строк до завершения команды используйте обычный `wd --exec`.
+
+Команда `wd --exec --compress "Write-Output 'first'; exit 23"` выводит `first` и возвращает код 23. При `throw` уже напечатанный текст сохраняется перед сообщением об ошибке. Для длинного вывода с явным `exit` обновите и клиент, и хост. Если дочерний процесс унаследовал открытый поток вывода и не закрывает его, ожидание ограничено параметром `--timeout`.
 
 Когда **включать**:
 - `docker logs --tail N` на болтливом контейнере (ratio 5–10×)
@@ -328,7 +330,7 @@ Trace через `RUST_LOG=debug` показывает каждый recv'ed pack
 
 ### `--compress` wire-format
 
-**Exit code в обоих путях передаётся in-band через `__WD_RC__<rc>__` маркер внутри gzipped payload'а** — это POSIX-portable (работает в bash/sh/dash на удалённой стороне) и обходит проблему `${PIPESTATUS[0]}` теряющегося в pipe-subshell'е. Sentinel rc хардкоженый 0 — runner после decode извлекает реальный rc из marker'а через `extract_compressed_rc`.
+При обычном завершении код ответа хранится внутри сжатых данных в маркере `__WD_RC__<rc>__`. Заключительная строка `__WD_DONE_<uuid>__0` сообщает, что ответ готов. После распаковки `extract_compressed_rc` извлекает настоящий код команды. В bash это позволяет обойтись без `${PIPESTATUS[0]}`.
 
 Bash (через `--ssh`):
 ```bash
@@ -343,17 +345,25 @@ PowerShell (host-direct):
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 Write-Output "__WD_READY_<uuid>__"
 $LASTEXITCODE=0; $ErrorActionPreference='Stop'
-try { $out = & { <cmd> } 2>&1 | Out-String } catch { $out = $_.ToString(); $LASTEXITCODE=1 }
-$rc = $LASTEXITCODE
-$ms = New-Object System.IO.MemoryStream
-$gz = New-Object System.IO.Compression.GZipStream($ms, [System.IO.Compression.CompressionMode]::Compress)
-$bytes = [Text.Encoding]::UTF8.GetBytes($out + "__WD_RC__" + $rc + "__")
-$gz.Write($bytes, 0, $bytes.Length); $gz.Close()
-Write-Output ([Convert]::ToBase64String($ms.ToArray()))
+$wdLines=$null; $wdError=''
+try {
+    & { <cmd> } 2>&1 | Out-String -Stream -OutVariable wdLines > $null
+} catch {
+    $wdError=$_.ToString(); $LASTEXITCODE=1
+} finally {
+    $rc = $LASTEXITCODE
+    $out = if ($wdLines.Count) { ($wdLines -join [char]10) + [char]10 } else { '' }
+    $out = ($out + $wdError).Replace("`r`n","`n")
+    $ms = New-Object System.IO.MemoryStream
+    $gz = New-Object System.IO.Compression.GZipStream($ms, [System.IO.Compression.CompressionMode]::Compress)
+    $bytes = [Text.Encoding]::UTF8.GetBytes($out + "__WD_RC__" + $rc + "__")
+    $gz.Write($bytes, 0, $bytes.Length); $gz.Close()
+    Write-Output ([Convert]::ToBase64String($ms.ToArray()))
+}
 Write-Output "__WD_DONE_<uuid>__0"
 ```
 
-Между `__WD_READY_` и `__WD_DONE_` — base64-encoded gzip-payload (multi-line, 76 chars per line для bash; single-line для PS). Runner буферит весь блок до sentinel'а, потом decode + extract_compressed_rc → один callback. Streaming в этом режиме не работает — trade-off opt-in флага.
+При явном `exit` PowerShell выполняет `finally` и завершает процесс до вывода `__WD_DONE_`. Код в `$LASTEXITCODE` в этот момент ещё может принадлежать предыдущей программе. Клиент распаковывает ответ после `__WD_READY_` и берёт код завершения из сообщения хоста `ShellExit`. Команда выполняется однократно.
 
 ### Известная limitation: cyrillic в PS source-литералах
 
