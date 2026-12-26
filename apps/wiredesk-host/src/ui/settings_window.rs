@@ -82,6 +82,7 @@ pub struct SettingsWindow {
     pub system_frame: nwg::Frame,
     pub system_layout: nwg::GridLayout,
     pub autostart_check: nwg::CheckBox,
+    startup_checked: std::cell::Cell<bool>,
     pub browser_check: nwg::CheckBox,
     pub copy_mac_btn: nwg::Button,
 
@@ -352,9 +353,13 @@ impl SettingsWindow {
                 .flags(nwg::FrameFlags::VISIBLE | nwg::FrameFlags::BORDER)
                 .build(&mut s.system_frame)?;
 
-            // Reflect actual registry state, not just config.run_on_startup —
-            // user might have toggled the run-key elsewhere between sessions.
-            let want_startup = config.run_on_startup || autostart::is_enabled();
+            // An unreadable task must not look like an explicit opt-out.
+            let startup = autostart::initially_checked(config.run_on_startup);
+            if let Err(e) = &startup {
+                log::warn!("autostart: cannot inspect the logon task: {e}");
+            }
+            let want_startup = startup.as_ref().copied().unwrap_or(config.run_on_startup);
+            s.startup_checked.set(want_startup);
             let initial_check = if want_startup {
                 nwg::CheckBoxState::Checked
             } else {
@@ -364,7 +369,12 @@ impl SettingsWindow {
             // that comes up unelevated cannot click elevated windows, and
             // that is precisely why this box went unticked for months.
             nwg::CheckBox::builder()
-                .text("Run on startup (as admin)")
+                .text(if startup.is_ok() {
+                    "Run on startup (as admin)"
+                } else {
+                    "Startup status unavailable"
+                })
+                .enabled(startup.is_ok())
                 .check_state(initial_check)
                 .parent(&s.system_frame)
                 .build(&mut s.autostart_check)?;
@@ -565,6 +575,17 @@ impl SettingsWindow {
         self.window.set_visible(false);
     }
 
+    pub fn save_autostart(&self, desired: bool) -> std::io::Result<()> {
+        if !self.autostart_check.enabled() {
+            return Ok(());
+        }
+        if let Some(change) = autostart::settings_request(self.startup_checked.get(), desired) {
+            autostart::apply(change)?;
+        }
+        self.startup_checked.set(desired);
+        Ok(())
+    }
+
     /// Read values out of the form into a typed `HostConfig`. Returns
     /// `Err(message)` on the first validation failure so the caller can
     /// surface it via `set_message`. The input strings are trimmed.
@@ -579,7 +600,11 @@ impl SettingsWindow {
         let baud = format::validate_baud(&self.baud_input.text())?;
         let width = format::validate_dimension(&self.width_input.text())?;
         let height = format::validate_dimension(&self.height_input.text())?;
-        let run_on_startup = self.autostart_check.check_state() == nwg::CheckBoxState::Checked;
+        let run_on_startup = if self.autostart_check.enabled() {
+            self.autostart_check.check_state() == nwg::CheckBoxState::Checked
+        } else {
+            base.run_on_startup
+        };
         let start_browser = self.browser_check.check_state() == nwg::CheckBoxState::Checked;
         // Task 8: file clipboard receive toggle. Checkbox lives in the
         // Clipboard group; mirrors the Mac client's `receive_files` toggle.
