@@ -45,48 +45,152 @@ fn unquote(s: &str) -> String {
         .to_string()
 }
 
-/// Whether startup should (re)write the autostart entry. True only when the
-/// config asks for autostart *and* the registered command isn't already
-/// exactly what this executable would register — so an entry pointing at an
-/// old install path gets corrected instead of silently launching a stale
-/// binary. Startup never *removes* an entry: the settings window treats an
-/// externally-set one as authoritative (`run_on_startup || is_enabled()`),
-/// and undoing that here would fight the user's own toggle.
-pub fn needs_refresh(want: bool, stored: Option<&str>, expected: &str) -> bool {
-    want && stored != Some(expected)
+/// Startup only reconciles an opt-in. Removing an externally configured task
+/// requires an explicit change to the checkbox.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Request {
+    Startup,
+    SaveChecked,
+    Enable,
+    Disable,
+}
+
+#[derive(Debug)]
+struct LogonTask {
+    command: String,
+    installed: bool,
+    enabled: bool,
+    ready: bool,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum Change {
+    Keep,
+    EnableTask,
+    Create,
+    Replace,
+    DeleteTask,
+    DeleteRun,
+}
+
+fn same_command(left: &str, right: &str) -> bool {
+    fn normalized(path: &str) -> String {
+        let path = unquote(path).replace('/', r"\");
+        path.strip_prefix(r"\\?\").unwrap_or(&path).to_lowercase()
+    }
+    normalized(left) == normalized(right)
+}
+
+/// An unreadable task must never be treated as a missing one. In particular
+/// this prevents a second startup mechanism after a failed task query.
+fn decide(
+    request: Request,
+    task: std::io::Result<Option<LogonTask>>,
+    run: Option<&str>,
+    expected: &str,
+) -> std::io::Result<Change> {
+    let task = task?;
+    if request == Request::Disable {
+        return Ok(if task.is_some() {
+            Change::DeleteTask
+        } else {
+            Change::DeleteRun
+        });
+    }
+    let Some(task) = task else {
+        return Ok(
+            if request == Request::Startup && run.is_some_and(|path| same_command(path, expected)) {
+                Change::Keep
+            } else {
+                Change::Create
+            },
+        );
+    };
+    let same = same_command(&task.command, expected);
+    if !task.enabled {
+        // Respect a deliberate disable in Task Scheduler. Only an explicit
+        // opt-in from the registered binary may re-enable this definition.
+        if request == Request::Startup {
+            return Ok(Change::Keep);
+        }
+        if request == Request::Enable && same && task.ready {
+            return Ok(Change::EnableTask);
+        }
+        return Err(std::io::Error::other(
+            "check the disabled WireDesk Host task in Task Scheduler",
+        ));
+    }
+    if task.ready && (task.installed || same) {
+        // Preserve the registered action, time limit and principal, including
+        // when a developer happens to run another copy of this host.
+        return Ok(if request != Request::Startup && run.is_some() {
+            Change::DeleteRun
+        } else {
+            Change::Keep
+        });
+    }
+    if task.installed {
+        return Err(std::io::Error::other(
+            "check the installed WireDesk Host logon task in Task Scheduler",
+        ));
+    }
+    Ok(Change::Replace)
 }
 
 // --- Windows ---------------------------------------------------------------
 
 #[cfg(windows)]
-pub fn enable() -> std::io::Result<()> {
-    match create_logon_task() {
+pub fn apply(request: Request) -> std::io::Result<()> {
+    let expected = expected_command()?;
+    let change = decide(
+        request,
+        registered_task(),
+        run_value().as_deref(),
+        &expected,
+    )?;
+    match change {
+        Change::Keep => return Ok(()),
+        Change::EnableTask => {
+            // /Change /Enable keeps the principal, triggers and time limit.
+            let out = schtasks(&["/Change", "/TN", TASK_NAME, "/Enable"])?;
+            if !out.status.success() {
+                return Err(std::io::Error::other(format!(
+                    "schtasks /Change: {}",
+                    console_text(&out.stderr, &out.stdout)
+                )));
+            }
+            if !registered_task()?.is_some_and(|task| {
+                task.enabled && task.ready && same_command(&task.command, &expected)
+            }) {
+                return Err(std::io::Error::other(
+                    "could not verify the enabled logon task",
+                ));
+            }
+            return delete_run_value();
+        }
+        Change::DeleteRun => return delete_run_value(),
+        Change::DeleteTask => {
+            delete_logon_task()?;
+            return delete_run_value();
+        }
+        Change::Create | Change::Replace => {}
+    }
+    match create_logon_task(change == Change::Replace) {
         Ok(()) => {
-            // Which of the two got armed is the first thing anyone asks when
-            // autostart misbehaves, and it cannot be read off Task Manager:
-            // its Startup tab lists the Run key only, never a logon task.
             log::info!("autostart: elevated logon task '{TASK_NAME}' registered");
-            // Only one of the two may be armed, or the host starts twice at
-            // logon. The single-instance mutex turns the second start into
-            // "open Settings", which is not what anyone wants at boot.
             if let Err(e) = delete_run_value() {
                 log::warn!("autostart: logon task created but Run value lingers: {e}");
             }
             Ok(())
         }
-        // A task exists that this process could not rewrite - almost always
-        // because it is running unelevated. Adding a Run value on top would
-        // arm *both*: at the next logon the task would start whatever path
-        // it still holds (an old install, possibly) and the Run value would
-        // start this one, with the single-instance mutex picking a winner
-        // at random. Report the failure instead, so the Settings window
-        // says so and the user knows to relaunch as administrator.
-        Err(e) if stored_task_present() => Err(std::io::Error::other(format!(
-            "a 'WireDesk Host' logon task is already registered and could not be \
-             updated ({e}). Run WireDesk as administrator and save again, or \
-             delete the task in Task Scheduler."
-        ))),
         Err(e) => {
+            // A task could appear between the first query and the failed create.
+            if change != Change::Create || !can_fall_back(registered_task())? {
+                return Err(std::io::Error::other(format!(
+                    "could not update the existing WireDesk Host task ({e}). \
+                     Check Task Scheduler or save again as administrator."
+                )));
+            }
             log::warn!(
                 "autostart: no elevated logon task ({e}); falling back to the Run key. \
                  The host will start unelevated and will not be able to click \
@@ -97,32 +201,32 @@ pub fn enable() -> std::io::Result<()> {
     }
 }
 
-/// Whether a logon task is registered at all, whatever it points at.
-#[cfg(windows)]
-fn stored_task_present() -> bool {
-    task_command().is_some()
+fn can_fall_back(task: std::io::Result<Option<LogonTask>>) -> std::io::Result<bool> {
+    Ok(task?.is_none())
 }
 
 #[cfg(windows)]
-pub fn disable() -> std::io::Result<()> {
-    let task = delete_logon_task();
-    let run = delete_run_value();
-    // Report the first real failure, but always attempt both.
-    task.and(run)
+pub fn initially_checked(configured: bool) -> std::io::Result<bool> {
+    Ok(initial_selection(
+        registered_task()?,
+        configured,
+        run_value().is_some(),
+    ))
 }
 
-#[cfg(windows)]
-pub fn is_enabled() -> bool {
-    stored_command().is_some()
+fn initial_selection(task: Option<LogonTask>, configured: bool, run: bool) -> bool {
+    // A non-elevated task may still launch the host. It must remain visible
+    // and removable even when it fails the requirements for a healthy task.
+    run || task.map_or(configured, |t| t.enabled)
 }
 
-/// The command currently registered to start the host at logon — the
-/// scheduled task first, then the Run value. `None` when neither exists.
-/// Lets the caller spot a *stale* entry, which a bare "does it exist"
-/// check cannot.
-#[cfg(windows)]
-pub fn stored_command() -> Option<String> {
-    task_command().or_else(run_value)
+pub fn settings_request(previous: bool, desired: bool) -> Option<Request> {
+    match (previous, desired) {
+        (true, true) => Some(Request::SaveChecked),
+        (false, true) => Some(Request::Enable),
+        (true, false) => Some(Request::Disable),
+        (false, false) => None,
+    }
 }
 
 /// Run `schtasks.exe` with no console window flashing on the user's screen.
@@ -138,7 +242,7 @@ fn schtasks(args: &[&str]) -> std::io::Result<std::process::Output> {
 }
 
 #[cfg(windows)]
-fn create_logon_task() -> std::io::Result<()> {
+fn create_logon_task(replace: bool) -> std::io::Result<()> {
     // The path is quoted *inside* the `/TR` value, not just passed as one
     // argument. `schtasks` splits that value into a command and its
     // arguments at the first space, so an install under
@@ -151,10 +255,14 @@ fn create_logon_task() -> std::io::Result<()> {
     // administrator token, so input injection reaches elevated windows.
     // `/SC ONLOGON` + the default interactive-token principal means it
     // starts in the user's own desktop session, with no UAC prompt.
-    // `/F` overwrites a task left behind by an older install path.
-    let out = schtasks(&[
-        "/Create", "/TN", TASK_NAME, "/TR", &exe, "/SC", "ONLOGON", "/RL", "HIGHEST", "/F",
-    ])?;
+    // Never force-overwrite a task that appeared after a negative lookup.
+    let mut args = vec![
+        "/Create", "/TN", TASK_NAME, "/TR", &exe, "/SC", "ONLOGON", "/RL", "HIGHEST",
+    ];
+    if replace {
+        args.push("/F");
+    }
+    let out = schtasks(&args)?;
     if out.status.success() {
         return Ok(());
     }
@@ -166,9 +274,6 @@ fn create_logon_task() -> std::io::Result<()> {
 
 #[cfg(windows)]
 fn delete_logon_task() -> std::io::Result<()> {
-    if task_command().is_none() {
-        return Ok(());
-    }
     let out = schtasks(&["/Delete", "/TN", TASK_NAME, "/F"])?;
     if out.status.success() {
         return Ok(());
@@ -179,13 +284,132 @@ fn delete_logon_task() -> std::io::Result<()> {
     )))
 }
 
+/// GetTask reports a missing task by HRESULT, independent of the OS language.
+/// A failure anywhere else (including Connect/GetFolder) is not evidence that
+/// the name is free. Read typed properties instead of parsing schtasks XML.
 #[cfg(windows)]
-fn task_command() -> Option<String> {
-    let out = schtasks(&["/Query", "/TN", TASK_NAME, "/XML"]).ok()?;
-    if !out.status.success() {
-        return None;
+fn registered_task() -> std::io::Result<Option<LogonTask>> {
+    use windows::core::{Interface, BSTR, HRESULT, VARIANT};
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, RPC_E_CHANGED_MODE, VARIANT_BOOL};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+        COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::System::TaskScheduler::{
+        IExecAction, ITaskService, TaskScheduler, TASK_LOGON_INTERACTIVE_TOKEN,
+        TASK_RUNLEVEL_HIGHEST, TASK_TRIGGER_LOGON,
+    };
+
+    struct Apartment;
+    impl Drop for Apartment {
+        fn drop(&mut self) {
+            unsafe { CoUninitialize() };
+        }
     }
-    parse_task_command(&out.stdout)
+
+    // SAFETY: local COM pointers drop before the apartment guard. Pair both
+    // S_OK and S_FALSE, but never uninitialize another caller's apartment.
+    unsafe {
+        let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let _apartment = if init == RPC_E_CHANGED_MODE {
+            None
+        } else {
+            init.ok()?;
+            Some(Apartment)
+        };
+        let service: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)?;
+        let empty = VARIANT::default();
+        service.Connect(&empty, &empty, &empty, &empty)?;
+        let folder = service.GetFolder(&BSTR::from(r"\"))?;
+        let task = match folder.GetTask(&BSTR::from(TASK_NAME)) {
+            Ok(task) => task,
+            Err(e) if e.code() == HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let definition = task.Definition()?;
+        let actions = definition.Actions()?;
+        let mut count = 0;
+        actions.Count(&mut count)?;
+        if count != 1 {
+            return Err(std::io::Error::other("expected one WireDesk Host action"));
+        }
+        let exec: IExecAction = actions.get_Item(1)?.cast()?;
+        let mut path = BSTR::new();
+        exec.Path(&mut path)?;
+        let command = String::try_from(path).map_err(std::io::Error::other)?;
+
+        let principal = definition.Principal()?;
+        let mut level = Default::default();
+        let mut logon = Default::default();
+        principal.RunLevel(&mut level)?;
+        principal.LogonType(&mut logon)?;
+        let triggers = definition.Triggers()?;
+        triggers.Count(&mut count)?;
+        let mut at_logon = false;
+        for i in 1..=count {
+            let trigger = triggers.get_Item(i)?;
+            let mut kind = Default::default();
+            let mut enabled = VARIANT_BOOL::default();
+            trigger.Type(&mut kind)?;
+            trigger.Enabled(&mut enabled)?;
+            if kind == TASK_TRIGGER_LOGON && enabled.as_bool() {
+                at_logon = true;
+                break;
+            }
+        }
+        let ready =
+            at_logon && level == TASK_RUNLEVEL_HIGHEST && logon == TASK_LOGON_INTERACTIVE_TOKEN;
+        checked_task(
+            &command,
+            &installed_command()?,
+            task.Enabled()?.as_bool(),
+            ready,
+        )
+        .map(Some)
+    }
+}
+
+/// A system path is used only to veto a registration change, never to launch
+/// a command obtained from the task or to select a new executable.
+#[cfg(windows)]
+fn installed_command() -> std::io::Result<String> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{FOLDERID_ProgramFiles, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+
+    // SAFETY: copy the system-owned NUL-terminated buffer and free it exactly once.
+    let folder = unsafe {
+        let raw = SHGetKnownFolderPath(&FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, None)?;
+        let text = raw.to_string();
+        CoTaskMemFree(Some(raw.0.cast()));
+        text.map_err(std::io::Error::other)?
+    };
+    Ok(format!(r"{folder}\WireDesk\wiredesk-host.exe"))
+}
+
+fn checked_task(
+    command: &str,
+    installed: &str,
+    enabled: bool,
+    ready: bool,
+) -> std::io::Result<LogonTask> {
+    let command = unquote(command);
+    if command.contains(['"', '\0'])
+        || !command
+            .rsplit(['\\', '/'])
+            .next()
+            .is_some_and(|name| name.eq_ignore_ascii_case("wiredesk-host.exe"))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "unexpected WireDesk Host task command",
+        ));
+    }
+    Ok(LogonTask {
+        installed: same_command(&command, installed),
+        command,
+        enabled,
+        ready,
+    })
 }
 
 /// Pick the message a failed `schtasks` run left behind — it writes to
@@ -200,9 +424,7 @@ fn console_text(stderr: &[u8], stdout: &[u8]) -> String {
     }
 }
 
-/// Decode `schtasks` output: `/XML` answers in UTF-16LE with a BOM, plain
-/// queries in the console code page. Treat the BOM as the signal and fall
-/// back to a lossy UTF-8 read, which is right for ASCII either way.
+/// Decode schtasks diagnostics. They are never used to detect a missing task.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn decode_console(bytes: &[u8]) -> String {
     if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
@@ -215,27 +437,6 @@ fn decode_console(bytes: &[u8]) -> String {
         return String::from_utf16_lossy(&units);
     }
     String::from_utf8_lossy(bytes).into_owned()
-}
-
-/// Pull the `<Command>` out of a task definition. Hand-parsed rather than
-/// pulled through an XML crate: one element, one shape, and the host
-/// already avoids dependencies it can spell out in ten lines.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn parse_task_command(xml: &[u8]) -> Option<String> {
-    let text = decode_console(xml);
-    let start = text.find("<Command>")? + "<Command>".len();
-    let end = text[start..].find("</Command>")? + start;
-    let raw = text[start..end].trim();
-    if raw.is_empty() {
-        return None;
-    }
-    // Task XML escapes only these in element text.
-    let unescaped = raw
-        .replace("&quot;", "\"")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&");
-    Some(unquote(&unescaped))
 }
 
 #[cfg(windows)]
@@ -400,74 +601,195 @@ fn encode_utf16(s: &str) -> Vec<u16> {
 }
 
 // --- Non-Windows stubs ------------------------------------------------------
-//
-// These let the rest of the host code call `autostart::*` unconditionally
-// without spraying `cfg(windows)` everywhere. On macOS / Linux we silently
-// claim "not enabled" and "no-op" for toggles.
 
 #[cfg(not(windows))]
-pub fn enable() -> std::io::Result<()> {
+pub fn apply(_request: Request) -> std::io::Result<()> {
     Ok(())
 }
 
 #[cfg(not(windows))]
-pub fn disable() -> std::io::Result<()> {
-    Ok(())
-}
-
-#[cfg(not(windows))]
-pub fn is_enabled() -> bool {
-    false
-}
-
-#[cfg(not(windows))]
-pub fn stored_command() -> Option<String> {
-    None
+pub fn initially_checked(_configured: bool) -> std::io::Result<bool> {
+    Ok(false)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    const INSTALLED: &str = r"C:\Program Files\WireDesk\wiredesk-host.exe";
+    const LOCAL: &str = r"C:\dev\wiredesk-host.exe";
 
-    /// Real registry / Task Scheduler probe — only meaningful on Windows.
-    /// Marked `#[ignore]` so it doesn't run in CI / on macOS dev. Run
-    /// manually via `cargo test -p wiredesk-host -- --ignored`.
+    fn task(path: &str, ready: bool) -> std::io::Result<Option<LogonTask>> {
+        checked_task(path, INSTALLED, true, ready).map(Some)
+    }
+
+    /// Explicit, read-only check. Never overwrite or remove a real user's task,
+    /// even if someone runs the entire ignored test suite.
+    #[cfg(windows)]
     #[test]
-    #[ignore]
-    fn windows_enable_then_disable_round_trip() {
-        let pre = is_enabled();
-        enable().expect("enable");
-        assert!(is_enabled(), "expected enabled after enable()");
+    #[ignore = "requires a Windows host with an installed logon task"]
+    fn windows_installed_task_is_readable() {
+        let task = registered_task()
+            .unwrap()
+            .expect("expected a registered task");
+        assert!(task.installed && task.ready && task.enabled);
+        assert!(initially_checked(false).unwrap());
         assert_eq!(
-            stored_command().as_deref(),
-            expected_command().ok().as_deref(),
-            "registered command should point at this executable"
+            decide(Request::Startup, Ok(Some(task)), None, LOCAL).unwrap(),
+            Change::Keep
         );
-        disable().expect("disable");
-        assert!(!is_enabled(), "expected disabled after disable()");
-        // Restore prior state if it was set.
-        if pre {
-            let _ = enable();
-        }
     }
 
     #[test]
     fn refresh_only_when_wanted_and_out_of_date() {
-        let want = r"C:\app\wiredesk-host.exe";
-        // Off in config — startup keeps its hands off the entry either way.
-        assert!(!needs_refresh(false, None, want));
-        assert!(!needs_refresh(
+        use Request::Startup;
+        assert_eq!(
+            decide(Startup, Ok(None), None, LOCAL).unwrap(),
+            Change::Create
+        );
+        assert_eq!(
+            decide(Startup, task(LOCAL, true), None, LOCAL).unwrap(),
+            Change::Keep
+        );
+        assert_eq!(
+            decide(Startup, task(LOCAL, false), None, LOCAL).unwrap(),
+            Change::Replace
+        );
+        assert_eq!(
+            decide(Startup, task(LOCAL, true), None, INSTALLED).unwrap(),
+            Change::Replace
+        );
+        assert_eq!(
+            decide(Startup, Ok(None), Some(LOCAL), LOCAL).unwrap(),
+            Change::Keep
+        );
+        assert_eq!(
+            decide(Startup, Ok(None), Some(LOCAL), INSTALLED).unwrap(),
+            Change::Create
+        );
+        // An explicit Save as admin can upgrade the Run fallback to a task.
+        assert_eq!(
+            decide(Request::Enable, Ok(None), Some(LOCAL), LOCAL).unwrap(),
+            Change::Create
+        );
+    }
+
+    #[test]
+    fn startup_save_and_restart_keep_installed_task_from_other_copies() {
+        for path in [
+            INSTALLED,
+            r#""c:\PROGRAM FILES\WireDesk\wiredesk-host.EXE""#,
+            r"\\?\C:\Program Files\WireDesk\wiredesk-host.exe",
+            "C:/Program Files/WireDesk/wiredesk-host.exe",
+        ] {
+            for request in [Request::Startup, Request::SaveChecked, Request::Enable] {
+                for expected in [LOCAL, INSTALLED] {
+                    assert_eq!(
+                        decide(request, task(path, true), None, expected).unwrap(),
+                        Change::Keep
+                    );
+                }
+                assert!(decide(request, task(path, false), None, LOCAL).is_err());
+            }
+        }
+        let other = r"C:\dev\Program Files\WireDesk\wiredesk-host.exe";
+        assert_eq!(
+            decide(Request::Startup, task(other, true), None, LOCAL).unwrap(),
+            Change::Replace
+        );
+    }
+
+    #[test]
+    fn only_explicit_opt_in_from_the_installed_host_reenables_an_existing_task() {
+        let disabled = || checked_task(INSTALLED, INSTALLED, false, true).map(Some);
+        assert!(!initial_selection(disabled().unwrap(), true, false));
+        assert!(initial_selection(
+            task(INSTALLED, true).unwrap(),
             false,
-            Some(r"C:\old\wiredesk-host.exe"),
-            want
+            false
         ));
-        // On, but nothing registered yet — the case the settings window
-        // used to be the only way to reach.
-        assert!(needs_refresh(true, None, want));
-        // On and already exact — no write, no log noise on every boot.
-        assert!(!needs_refresh(true, Some(want), want));
-        // On but pointing at where the exe used to live.
-        assert!(needs_refresh(true, Some(r"C:\old\wiredesk-host.exe"), want));
+        assert!(initial_selection(None, true, false));
+        assert!(initial_selection(None, false, true));
+        assert_eq!(
+            decide(Request::Startup, disabled(), None, INSTALLED).unwrap(),
+            Change::Keep
+        );
+        assert!(decide(Request::SaveChecked, disabled(), None, INSTALLED).is_err());
+        assert!(decide(Request::Enable, disabled(), None, LOCAL).is_err());
+        assert_eq!(
+            decide(Request::Enable, disabled(), None, INSTALLED).unwrap(),
+            Change::EnableTask
+        );
+        let invalid = checked_task(INSTALLED, INSTALLED, false, false).map(Some);
+        assert!(decide(Request::Enable, invalid, None, INSTALLED).is_err());
+    }
+
+    #[test]
+    fn active_tasks_can_always_be_unchecked_even_without_highest_privileges() {
+        for configured in [false, true] {
+            for ready in [false, true] {
+                for run in [false, true] {
+                    let active = task(INSTALLED, ready).unwrap();
+                    let checked = initial_selection(active, configured, run);
+                    assert!(checked);
+                    let request = settings_request(checked, false).unwrap();
+                    assert_eq!(request, Request::Disable);
+                    assert_eq!(
+                        decide(request, task(INSTALLED, ready), run.then_some(LOCAL), LOCAL)
+                            .unwrap(),
+                        Change::DeleteTask
+                    );
+                }
+            }
+        }
+        assert_eq!(settings_request(false, false), None);
+        assert_eq!(settings_request(false, true), Some(Request::Enable));
+        assert_eq!(settings_request(true, true), Some(Request::SaveChecked));
+    }
+
+    #[test]
+    fn explicit_disable_and_duplicate_cleanup_are_distinct() {
+        assert_eq!(
+            decide(Request::Enable, task(INSTALLED, true), Some(LOCAL), LOCAL).unwrap(),
+            Change::DeleteRun
+        );
+        assert_eq!(
+            decide(Request::Disable, task(INSTALLED, true), None, LOCAL).unwrap(),
+            Change::DeleteTask
+        );
+        assert_eq!(
+            decide(Request::Disable, Ok(None), Some(LOCAL), LOCAL).unwrap(),
+            Change::DeleteRun
+        );
+    }
+
+    #[test]
+    fn no_mutations_or_run_fallback_when_query_is_inconclusive() {
+        use std::io::ErrorKind;
+        for kind in [
+            ErrorKind::PermissionDenied,
+            ErrorKind::Other,
+            ErrorKind::InvalidData,
+        ] {
+            for request in [
+                Request::Startup,
+                Request::SaveChecked,
+                Request::Enable,
+                Request::Disable,
+            ] {
+                assert_eq!(
+                    decide(request, Err(kind.into()), None, LOCAL)
+                        .unwrap_err()
+                        .kind(),
+                    kind
+                );
+            }
+            assert!(can_fall_back(Err(kind.into())).is_err());
+        }
+        assert!(can_fall_back(Ok(None)).unwrap());
+        assert!(!can_fall_back(task(INSTALLED, true)).unwrap());
+        for command in ["", "  ", r#""C:\invalid"#, r"C:\other.exe", "bad\0path"] {
+            assert!(decide(Request::Enable, task(command, true), None, LOCAL).is_err());
+        }
     }
 
     #[test]
@@ -494,44 +816,25 @@ mod tests {
     }
 
     #[test]
-    fn task_xml_yields_the_registered_command() {
-        let xml = br#"<?xml version="1.0" encoding="UTF-16"?>
-<Task version="1.2"><Actions Context="Author">
-<Exec><Command>C:\Download\wiredesk-host.exe</Command></Exec>
-</Actions></Task>"#;
-        assert_eq!(
-            parse_task_command(xml).as_deref(),
-            Some(r"C:\Download\wiredesk-host.exe")
-        );
-        // UTF-16LE with a BOM is what `schtasks /XML` actually writes.
-        let mut utf16: Vec<u8> = vec![0xFF, 0xFE];
-        utf16.extend(
-            "<Exec><Command>C:\\a b\\host.exe</Command></Exec>"
-                .encode_utf16()
-                .flat_map(|u| u.to_le_bytes()),
-        );
-        assert_eq!(
-            parse_task_command(&utf16).as_deref(),
-            Some(r"C:\a b\host.exe")
-        );
-        // Quoting and XML escaping both normalise away.
-        let esc = br#"<Command>&quot;C:\a &amp; b\host.exe&quot;</Command>"#;
-        assert_eq!(
-            parse_task_command(esc).as_deref(),
-            Some(r"C:\a & b\host.exe")
-        );
-        // No task, no command.
-        assert_eq!(parse_task_command(b"ERROR: cannot find the file"), None);
-        assert_eq!(parse_task_command(b"<Command>  </Command>"), None);
+    fn task_diagnostics_decode_utf16_and_plain_text() {
+        let mut bytes = vec![0xFF, 0xFE];
+        let text = "Задача не найдена";
+        bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        assert_eq!(decode_console(&bytes), text);
+        assert_eq!(decode_console(b"task error"), "task error");
     }
 
     #[cfg(not(windows))]
     #[test]
     fn non_windows_stubs_dont_panic() {
-        // No-op semantics: enable/disable always succeed, is_enabled always false.
-        assert!(enable().is_ok());
-        assert!(disable().is_ok());
-        assert!(!is_enabled());
-        assert_eq!(stored_command(), None);
+        for request in [
+            Request::Startup,
+            Request::SaveChecked,
+            Request::Enable,
+            Request::Disable,
+        ] {
+            assert!(apply(request).is_ok());
+        }
+        assert!(!initially_checked(false).unwrap());
     }
 }

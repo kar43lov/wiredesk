@@ -33,6 +33,6 @@ embed-manifest = "1"
 winresource = "0.1"
 
 [target.'cfg(windows)'.dependencies]
-windows = { workspace = true }
+windows = { workspace = true, features = ["Win32_System_TaskScheduler"] }
 native-windows-gui = "1"
 portable-pty = "0.9"

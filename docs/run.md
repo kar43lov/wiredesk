@@ -37,31 +37,19 @@ Release-сборка работает фоновым tray-приложением
 .\target\release\wiredesk-host.exe
 ```
 
-#### Ручное обновление и запуск из репозитория
+#### Системный автозапуск хоста
 
-Для текущего пользовательского варианта exe запускается непосредственно из
-`C:\Download\prjcts\wiredesk\target\release\`; перенос в Program Files не нужен.
-Перед обновлением закрыть хост через tray → Quit. Вставить весь блок в PowerShell:
+Задача планировщика `WireDesk Host` запускает `C:\Program Files\WireDesk\wiredesk-host.exe` при входе в Windows с правами администратора. Обычный пользователь должен иметь доступ на чтение и запуск. Запись в каталог и замена файла требуют повышения прав. Настройки остаются в `%APPDATA%\WireDesk\config.toml`.
 
-```powershell
-& {
-    $ErrorActionPreference = 'Stop'
-    Set-Location 'C:\Download\prjcts\wiredesk'
-    git pull --ff-only
-    if ($LASTEXITCODE -ne 0) { throw 'git pull failed' }
-    cargo build --release --locked -p wiredesk-host
-    if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
-    Start-Process '.\target\release\wiredesk-host.exe' -Verb RunAs
-}
-```
+При обновлении сначала соберите хост в репозитории и проверьте сборку. Сохраните резервную копию работающего файла. Завершите хост через **Quit** в трее. С правами администратора скопируйте проверенную сборку в защищённый каталог, проверьте права и контрольную сумму. Запустите существующую задачу. Для отката верните прежний файл по тому же пути. Если хост обеспечивает единственный канал связи, перед его остановкой подготовьте локальный способ восстановления доступа.
 
-Для запуска уже собранного exe достаточно `Start-Process` из последней строки.
-Это ручной запуск с запросом UAC; требования к каталогу для автоматической
-задачи планировщика описаны отдельно в `docs/known-limitations.md`.
+В планировщике можно снять ограничение длительности на вкладке **Параметры**. Для непрерывной работы у задачи выставлено `ExecutionTimeLimit = PT0S`. Хост не пересоздаёт работающую задачу при сохранении настроек и перезапуске. Если задачу отключили в планировщике, включите флажок в установленном хосте и сохраните настройки. Срок и остальные параметры останутся прежними. Запуск сборки из репозитория оставляет её привязанной к установленному хосту. Снятие флажка **Run on startup (as admin)** и сохранение удаляют задачу. При повторном включении проверьте путь и время работы новой задачи.
+
+Если проверка задачи не удалась, флажок недоступен. Хост сохраняет остальные настройки и не создаёт вторую запись автозапуска. Подробнее о системной задаче и запасном варианте см. в [настройке Windows](setup.md).
 
 - **Tray-меню** (правый клик): Show Settings / Open Logs / Quit
 - **Typography:** глобальный default font — Segoe UI 16px (`nwg::Font::set_global_default` сразу после `nwg::init()`, до построения окон). На Win11 со 100% scaling это нативный диалог-вид; контролы наследуют без явного присваивания.
-- **Settings window** (через tray): port — выпадающий список обнаруженных портов с подписью чипа («COM7 — FT232H», «COM5 — CH340», «COM9 — USB serial 1234:ABCD», «COM1 — serial») + free-text manual override («or type:»), обновляется при каждом открытии окна и по `Detect`. Кнопка `Detect` (`ui::format::classify_ports` / `target_indices`) перечисляет все serial-порты, заполняет дропдаун и авто-выбирает WireDesk-адаптер — CH340 VID 0x1A86 **или** FTDI VID 0x0403 (FT232H/R/2232/4232); при двух адаптерах берёт первый и просит выбрать. Выбор в дропдауне копирует bare-COM в manual-поле (canonical value, читается при Save). Дальше: baud, width/height, чекбокс «Run on startup (as admin)» (заводит задачу планировщика с `RunLevel HIGHEST`; из неэлевированного host'а откатывается на ключ `Run` с warning'ом в логе), кнопка Copy Mac launch command. Кнопки в нижнем button-bar: `Re&start` (сохраняет TOML и спавнит новый процесс через `Command::spawn` + `stop_thread_dispatch`; новый процесс получает mutex через 5×100ms retry-loop) / `&Save` (primary — пишет TOML без рестарта). Save+Restart pattern: большинство изменений требуют перезапуск для apply. **Исключение — чекбокс «Receive files»: применяется live по Save** (без Restart) через shared `Arc<AtomicBool>` (`main` → session_thread + Save-handler); порт/baud/размер/transport по-прежнему требуют Restart. Окно **resizable** (флаг `MAIN_WINDOW`, а не `WINDOW` — есть `WS_THICKFRAME` + minimize/maximize; nwg `GridLayout` reflow'ится по `WM_SIZE`, `center(true)` открывает окно по центру активного монитора). Раньше был `WINDOW` (fixed-border) — на мониторе с другим DPI/масштабом правая колонка раскладки обрезалась без возможности расширить окно.
+- **Settings window** (через tray): port — выпадающий список обнаруженных портов с подписью чипа («COM7 — FT232H», «COM5 — CH340», «COM9 — USB serial 1234:ABCD», «COM1 — serial») + free-text manual override («or type:»), обновляется при каждом открытии окна и по `Detect`. Кнопка `Detect` (`ui::format::classify_ports` / `target_indices`) перечисляет все serial-порты, заполняет дропдаун и авто-выбирает WireDesk-адаптер — CH340 VID 0x1A86 **или** FTDI VID 0x0403 (FT232H/R/2232/4232); при двух адаптерах берёт первый и просит выбрать. Выбор в дропдауне копирует bare-COM в manual-поле (canonical value, читается при Save). Дальше: baud, width/height, чекбокс «Run on startup (as admin)» (см. раздел о системном автозапуске), кнопка Copy Mac launch command. Кнопки в нижнем button-bar: `Re&start` (сохраняет TOML и спавнит новый процесс через `Command::spawn` + `stop_thread_dispatch`; новый процесс получает mutex через 5×100ms retry-loop) / `&Save` (primary — пишет TOML без рестарта). Save+Restart pattern: большинство изменений требуют перезапуск для apply. **Исключение — чекбокс «Receive files»: применяется live по Save** (без Restart) через shared `Arc<AtomicBool>` (`main` → session_thread + Save-handler); порт/baud/размер/transport по-прежнему требуют Restart. Окно **resizable** (флаг `MAIN_WINDOW`, а не `WINDOW` — есть `WS_THICKFRAME` + minimize/maximize; nwg `GridLayout` reflow'ится по `WM_SIZE`, `center(true)` открывает окно по центру активного монитора). Раньше был `WINDOW` (fixed-border) — на мониторе с другим DPI/масштабом правая колонка раскладки обрезалась без возможности расширить окно.
 - **Single-instance lock**: named mutex `WireDeskHostSingleton`. Второй запуск показывает «Already running — check tray icon» и выходит.
 - **Logs**: `%APPDATA%\WireDesk\host.log.YYYY-MM-DD` через `tracing-appender::rolling::daily`. `tracing-log::LogTracer` мостит legacy `log::*` в tracing, panics через `install_panic_hook()`.
 
