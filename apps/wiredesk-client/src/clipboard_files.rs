@@ -77,6 +77,13 @@ pub enum FileClipboardError {
     FfiError(String),
 }
 
+/// Record the observed generation even when the file probe later rejects
+/// the contents. Both platform counters can wrap, so compare for equality.
+#[cfg(any(test, target_os = "macos", target_os = "windows"))]
+fn clipboard_changed(last: &mut i64, current: i64) -> bool {
+    std::mem::replace(last, current) != current
+}
+
 /// Probe the general pasteboard for a single-file URL.
 ///
 /// * Updates `*last_change_count` to the current `NSPasteboard.changeCount()`
@@ -109,14 +116,9 @@ pub fn poll_file_url(last_change_count: &mut i64) -> Option<PathBuf> {
     // call only.
     let pb = unsafe { NSPasteboard::generalPasteboard() };
     let current = unsafe { pb.changeCount() } as i64;
-    if current == *last_change_count {
+    if !clipboard_changed(last_change_count, current) {
         return None;
     }
-    // Bump the counter eagerly — we've observed the change, even if we
-    // ultimately reject the contents (e.g., multi-file). Without this, a
-    // sticky multi-file selection would force a full pasteboard inspection
-    // on every poll tick until the user re-copies something.
-    *last_change_count = current;
 
     let items = unsafe { pb.pasteboardItems() }?;
     let count = items.count();
@@ -178,10 +180,9 @@ pub fn poll_file_url(last_change_count: &mut i64) -> Option<PathBuf> {
     let _guard = wiredesk_core::clipboard_lock::hold();
 
     let current = wiredesk_core::file_clipboard::current_clipboard_seq() as i64;
-    if current == *last_change_count {
+    if !clipboard_changed(last_change_count, current) {
         return None;
     }
-    *last_change_count = current;
     wiredesk_core::file_clipboard::poll_cf_hdrop()
 }
 
@@ -419,34 +420,15 @@ mod tests {
         assert_eq!(percent_decode("foo%2"), "foo%2");
     }
 
-    /// Change-count tracking is a pure ordering invariant: the function must
-    /// update `*last_change_count` to the observed value whenever it differs,
-    /// so a subsequent call with the same pasteboard state is a noop. We
-    /// can't drive `NSPasteboard.changeCount` from a unit test, but we can
-    /// assert the contract by reading the variable after a no-change call:
-    /// the helper must NOT mutate the counter when the pasteboard didn't
-    /// change.
-    ///
-    /// This test exercises the early-return branch on non-macOS too (stub
-    /// returns `None` without touching the counter), which is the same
-    /// invariant from the caller's perspective.
     #[test]
     fn poll_change_count_increments_dedup() {
-        let mut count: i64 = 0;
-        let _ = poll_file_url(&mut count);
-        // On non-macOS this is a no-op; on macOS in a CI/headless context
-        // the pasteboard is unlikely to have a file URL anyway. Either way
-        // the function must not panic and must leave `count` in a sane state
-        // (either unchanged at 0 or bumped to the current changeCount).
-        assert!(count >= 0);
-
-        // Calling again with the same counter value should be safe and not
-        // produce spurious file URLs from thin air.
-        let mut count2 = count;
-        let _ = poll_file_url(&mut count2);
-        // The counter may have been updated on macOS if changeCount > 0
-        // at start; either way it must not regress.
-        assert!(count2 >= count);
+        let mut last = -1;
+        assert!(clipboard_changed(&mut last, 0));
+        assert!(!clipboard_changed(&mut last, 0));
+        assert!(clipboard_changed(&mut last, 42));
+        assert!(!clipboard_changed(&mut last, 42));
+        assert!(clipboard_changed(&mut last, 0), "counter may wrap");
+        assert_eq!(last, 0);
     }
 
     #[test]
