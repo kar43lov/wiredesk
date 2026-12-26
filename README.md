@@ -344,7 +344,9 @@ wd --exec --compress --ssh prod-box "docker logs --tail 5000 app.main 2>&1"
 
 This skips raw mode and the interactive bridge entirely. The CLI sends the command wrapped in a UUID-tagged sentinel and reads the host's output until that sentinel line is seen, strips the prompt / banner / echoed command, and exits with the same code the command produced.
 
-`--compress` sends large text results such as logs or JSON over the link as gzip and base64. It works with host PowerShell and with bash over `--ssh`. PowerShell writes text with LF line endings in both modes. Compression buffers the result, so skip it for short responses or when you need live output. Decode failures return 125. See the [usage guide](docs/wd-exec-usage.md) for the limits of PowerShell input encoding.
+**If `wd --exec` warns about a damaged frame or an incomplete IPC reply, check the remote result before running the command again.** The command may have run and some output may already have reached stdout. In either case `wd` returns 125 without retrying. Update both the Mac app and the CLI for this check. It covers errors the client detects on the shared link. A packet that disappears without a detectable error can still go unnoticed.
+
+`--compress` sends large text results such as logs or JSON over the link as gzip and base64. It works with host PowerShell and with bash over `--ssh`. PowerShell writes text with LF line endings in both modes. Compression buffers the result, so skip it for short responses or when you need live output. See the [usage guide](docs/wd-exec-usage.md) for exit codes and PowerShell encoding limits.
 
 An explicit PowerShell `exit` keeps the preceding output and the process status, including with `--compress`. Update both the client and the host to get the complete output of a fast-exiting process. If a descendant keeps an output pipe open, `--timeout` still limits the wait.
 

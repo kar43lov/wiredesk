@@ -11,11 +11,13 @@ wd --exec --timeout <secs> "<command>"            # default 90s, exit 124 on tim
 wd --exec --compress "<command>"                  # gzip+base64 stdout (5-10x for text)
 ```
 
-`wd` is a zsh alias for `./target/release/wiredesk-term`. The binary itself is at `target/release/wiredesk-term`.
+На Mac `wd` — это псевдоним `target/release/wiredesk-term`.
+
+**Если видите `damaged frame` или `IPC reply incomplete`, не используйте полученные данные как полный ответ.** Клиент вернул 125. Команда могла выполниться. Перед повтором проверьте результат на хосте, особенно если команда меняет файлы или данные. Сам `wd` её не повторяет.
 
 ## Что нужно знать ДО запуска
 
-1. **`wd --exec` и `WireDesk.app` теперь работают параллельно** (Mac, начиная с feat/wd-exec-ipc). GUI на старте поднимает Unix-socket в `~/Library/Application Support/WireDesk/wd-exec.sock`, `wd --exec` коннектится к нему и ходит через тот же serial, который GUI использует для clipboard sync. Если GUI закрыт — `wd --exec` falls back на direct-open serial (поведение идентично pre-implementation). **Interactive `wd`** (без `--exec`, PTY-mode bridge для Ghostty/iTerm) с 2026-07-03 ходит через тот же сокет — GUI закрывать не нужно. С 2026-09-12 они ещё и не мешают друг другу: у хоста два shell-слота, и `wd --exec` выполняется при открытой консоли. `shell busy` (exit 125) теперь значит одно из двух — либо хост не пересобран и живёт на одном слоте (в `client.log` строка `connected to '<host>' (… proto v1)`), либо это второй **интерактивный** `wd`, а pty-слот один в любом случае.
+1. **На Mac можно оставить WireDesk открытым.** `wd` использует сокет `~/Library/Application Support/WireDesk/wd-exec.sock` и общее соединение приложения с хостом. Если подключиться к приложению не удалось, `wd` открывает порт напрямую. Как только `wd --exec` начинает отправлять запрос приложению, переход на прямое соединение исключён. Для этой защиты обновите и `WireDesk.app`, и `wiredesk-term`. Современный хост поддерживает одну интерактивную консоль и одновременно одну команду `--exec`. На старом хосте с одним слотом открытая консоль блокирует `--exec` (`shell busy`, код 125).
 2. **Macros в alias не работают с env-prefix.** Для трейса:
    ```bash
    export RUST_LOG=debug
@@ -23,7 +25,7 @@ wd --exec --compress "<command>"                  # gzip+base64 stdout (5-10x fo
    unset RUST_LOG
    ```
    Или вызывай бинарь напрямую: `RUST_LOG=debug ./target/release/wiredesk-term --exec "..."`.
-3. **Латенси handshake'а** ≈ 1.5–2 сек на каждый `wd --exec` (Hello → ShellOpen → spawn PS). Плюс **+2 сек drain после exit** (`apps/wiredesk-client/src/ipc.rs`, PR #21) — IPC handler держит `single_inflight` пока wire не стихнет, чтобы next request попал на чистый канал. Итого total latency ~3.5-4 сек round-trip на пустом cmd. Для batch'а — собирай команды в одну (`cmd1; cmd2; cmd3` через `--exec`).
+3. **Приложение подтверждает приём запроса до ожидания очереди.** Если за 2 секунды нет первого ответа, `wd` предупреждает о неопределённом результате. На исполнение самой команды действует отдельный лимит `--timeout`. Каждая команда открывает новую оболочку. Связанные команды с общими переменными отправляйте одним запросом.
 4. **Wire-channel — 3 Mbaud на FT232H (~300 KB/s), 115200 на CH340 (~11 KB/s)** — мелкий output ок, гигабайты не качай.
 5. **Длина команды не ограничена пакетом.** `wd` режет ввод на wire-пакеты по 4096 байт сам (с 2026-09-05; раньше команда длиннее 4 KB молча висла до таймаута, а GUI при этом переоткрывал порт). Практический потолок — 16 MB кадра IPC-сокета; но десятки килобайт удобнее положить в файл на host'е и звать скриптом.
 
@@ -92,20 +94,22 @@ wd --exec --compress --ssh prod-box "docker logs --tail 5000 app.main 2>&1"
 - `wd --exec --compress --ssh <alias>` — bash через `gzip -c | base64`
 - `wd --exec --compress` без --ssh — PowerShell через `[System.IO.Compression.GZipStream]`
 
-Кириллица в PS-выводе работает: обёртка явно ставит `[Console]::OutputEncoding = UTF8` перед запуском команды.
-
-Decode error → exit 125 (transport-class) с диагностикой в stderr `--compress decode failed: <msg>`.
+Сжатие сохраняет Unicode в тексте, который сформировала сама PowerShell. Если кириллица содержится в исходном тексте команды, см. [ограничения кодировки](#powershell-и-кириллица).
 
 ## Exit codes
 
 | Code | Значение |
 |---|---|
-| 0–253 | Реальный exit code команды (PS `$LASTEXITCODE` или bash `$?`) |
-| 1 | PS terminating error (catch'нулось через `try { } catch { }`) — например `Get-Item /nonexistent` |
-| 124 | Sentinel не пришёл за `--timeout` секунд (default 90). Convention `timeout(1)`. На stderr печатается `last bytes received: "..."` — last 256 байт wire-buffer'а для диагностики где залип (mid-MOTD vs после READY-marker vs mid-command output). |
-| 125 | Transport error (serial drop'нулся, host исчез) **или** `shell busy` — на старом хосте открыт интерактивный `wd` (см. п. 1 выше; на пересобранном хосте этого отказа больше нет) **или** GUI serial-link mid-reconnect (IPC mode: GUI чинит канал после frame-error storm / disconnect — на stderr `wd: transport reconnecting — retry shortly`, retry через пару секунд) **или** `--compress` decode failure (host выдал невалидный gzip+base64 payload — на stderr печатается `--compress decode failed: <msg>`) |
-| любой | **Ctrl+C / timeout на `wd --exec` через IPC mode**: term-процесс умирает мгновенно, но host-side команда продолжает выполняться до собственного завершения (не interrupt'им host shell mid-run — destructive operations safety). GUI handler ждёт sentinel/timeout, шлёт ShellClose, **drain'ит wire до idle** (PR #21) и потом освобождает single-inflight queue. Следующий `wd --exec` будет ждать пока wire не стихнет — для heavy-output cmd'а это до 30s. Acceptable trade-off для clean-state semantics. |
-| любой | Обычный shell exit propagation |
+| Код команды | `wd` передаёт код завершения, в том числе при явном `exit`. Код самой команды может совпасть со служебным кодом. Смотрите также сообщения в stderr. |
+| 1 | Ошибка PowerShell, хоста или подключения. Сюда относится и ошибка распаковки `--compress` при работе через приложение. |
+| 124 | До истечения `--timeout` не пришли `DONE` или `ShellExit`. По умолчанию лимит составляет 90 секунд. При прямом запуске в stderr также попадает конец ответа. |
+| 125 | Повреждён пакет (`damaged frame`), оборвался обмен с приложением (`IPC reply incomplete`), хост занят (`shell busy`), приложение восстанавливает соединение либо при прямом запуске не удалось распаковать ответ. |
+
+Если клиент обнаружил потерю пакета во время команды, он перестаёт выдавать данные. В stdout могут остаться строки до обрыва. Для уже отправленной команды клиент ждёт завершения, ошибки связи или таймаута. Предупреждение и код 125 имеют приоритет даже перед успешным завершением и таймаутом. Если сбой произошёл до приглашения SSH, клиент не отправляет саму команду.
+
+Проверка срабатывает на ошибки, о которых сообщает принимающая сторона. Она учитывает и незавершённый пакет, отброшенный после серии таймаутов. Обычная пауза безопасна. Канал общий, поэтому повреждение пакета другого типа тоже может вызвать предупреждение. Полностью пропавший пакет или фрагменты BLE, которые сборщик удалил без сообщения об ошибке, могут остаться незамеченными.
+
+При закрытии `wd` через Ctrl+C запущенная через приложение команда может продолжать работу. Проверяйте состояние хоста перед повтором.
 
 ## Гочи
 
@@ -130,8 +134,8 @@ Decode error → exit 125 (transport-class) с диагностикой в stder
   ```
 
 ### Sequential calls
-- Два `wd --exec` подряд работают (host slot free'ится между ними через ShellClose+Disconnect). Но **между ними ~3.5-4 сек overhead каждый раз** (handshake ~2s + drain ~2s). Для серии команд лучше — одна команда с `;` или `&&`.
-- **После heavy-failed cmd'а** (output >100KB → timeout 124) drain может занять до 30s (cap), пока host не докончит шипить tail. Это намеренно — иначе next cmd сел бы на saturated wire и тоже бы упал. Drain-marker в `~/Library/Application Support/WireDesk/client.log.YYYY-MM-DD`: `INFO IPC: post-cleanup drain: events_drained=N elapsed=...`.
+- Приложение возвращает результат и отправляет хосту `ShellClose`. Следующая команда ждёт, пока хост подтвердит закрытие через `ShellClosed` или завершит оболочку через `ShellExit`.
+- Без подтверждения приложение ждёт паузу в потоке событий. После штатного завершения хватает 150 мс тишины, после ошибки — 2 секунд. Новые события продлевают ожидание, общий предел составляет около 30 секунд. В журнале приложения ищите `IPC: post-cleanup drain`.
 
 ### Inline JSON / nested-quoted payloads — base64-passthrough
 
@@ -370,13 +374,14 @@ Write-Output "__WD_DONE_<uuid>__0"
 
 При явном `exit` PowerShell выполняет `finally` и завершает процесс до вывода `__WD_DONE_`. Код в `$LASTEXITCODE` в этот момент ещё может принадлежать предыдущей программе. Клиент распаковывает ответ после `__WD_READY_` и берёт код завершения из сообщения хоста `ShellExit`. Команда выполняется однократно.
 
-### Известная limitation: cyrillic в PS source-литералах
+### PowerShell и кириллица
 
-`wd --exec --compress 'Write-Output "Привет"'` — кириллица **в тексте PS-скрипта** придёт как mojibake (`╨Я╤А╨╕╨▓╨╡╤В`). Корень проблемы: PowerShell в pipe-mode читает stdin через `[Console]::InputEncoding` = OEM codepage (cp866 на RU Win11). UTF-8 байты от Mac'а интерпретируются как cp866 → строка содержит mojibake-кодпойнты ещё до того как наш wrapper успеет что-то сделать. Без compress'а это работает только потому что output идёт через ту же кривую cp866 в обратную сторону — два errors compensate roundtrip.
+На Windows PowerShell 5.1 с кодовой страницей CP866 проверены два разных случая.
 
-**Реальные кейсы (cyrillic в FILE CONTENT, в API responses, в БД-запросах) — работают**, потому что .NET StreamReader / API парсеры читают свои источники с правильным encoding и кладут в `$variable` корректную строку. Через `Out-String` → UTF8.GetBytes → wire — всё ок.
+- Если текст формирует сама команда, например `[char]0x42F`, обычный вывод может исказить кириллицу или заменить символы на `?`. Для такого текста лучше подходит `--compress`.
+- Если кириллица есть в самой команде, например `wd --exec --compress 'Write-Output "Привет"'`, PowerShell может неверно прочитать её из stdin ещё до сжатия. В обычном режиме ошибка иногда незаметна, поскольку обратное преобразование случайно восстанавливает исходные байты.
 
-**Workaround если нужен cyrillic literal:** не использовать compress для такой команды (`wd --exec` без `--compress` работает через accidental roundtrip). Или вынести payload в файл и читать через `Get-Content`.
+Для предсказуемого результата положите текст в файл UTF-8 на хосте и читайте его через `Get-Content -Encoding UTF8` с `--compress`. Ошибки кодировки не означают повреждения пакета и сами по себе не вызывают предупреждения с кодом 125.
 ## Куда смотреть дальше
 
 Разбор устройства канала и его подводных камней — в [`docs/architecture.md`](architecture.md) и [`docs/known-limitations.md`](known-limitations.md).

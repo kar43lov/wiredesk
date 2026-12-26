@@ -22,6 +22,9 @@ pub enum ShellKind {
 pub enum ExecEvent {
     /// Bytes read from the host shell's stdout (raw, not yet ANSI-stripped).
     ShellOutput(Vec<u8>),
+    /// Local receive error, ordered with output and end markers. Never
+    /// serialized on the wire. The legacy console ignores it.
+    FrameLost,
     /// Host shell terminated with this exit code (rare in `--exec` flow,
     /// the sentinel usually fires first; see PR #11 for context).
     ShellExit(i32),
@@ -50,6 +53,8 @@ pub enum ExecEvent {
 /// a meaningful "stuck where" tail before exiting 124.
 #[derive(Debug, Error)]
 pub enum ExecError {
+    #[error("damaged frame: output may be incomplete; command may have run and was not retried")]
+    FrameLost,
     #[error("transport: {0}")]
     Transport(String),
     #[error("transport closed")]

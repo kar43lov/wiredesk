@@ -31,7 +31,7 @@ use wiredesk_protocol::message::{
     ERR_SHELL_BUSY, ERR_SHELL_SPAWN, VERSION,
 };
 use wiredesk_protocol::packet::Packet;
-use wiredesk_transport::transport::Transport;
+use wiredesk_transport::transport::{discarded_frame, Transport};
 
 use crate::app::TransportEvent;
 use crate::{clipboard, exec_bridge};
@@ -660,7 +660,13 @@ fn reader_loop(
             let _ = outgoing_tx.send(Packet::new(Message::RxProgress { bytes }, 0));
             rx_progress.mark_sent(bytes, now);
         }
-        match transport.recv() {
+        let received = transport.recv();
+        // Put the loss in the same FIFO as the next output or exit. Even
+        // a partial-frame timeout can discard bytes before the idle check.
+        if matches!(&received, Err(e) if discarded_frame(e)) {
+            shell_slots.report_frame_loss();
+        }
+        match received {
             Ok(p) => {
                 // A real packet decoded → the channel is alive; clear the
                 // storm run and refresh the liveness clock.
@@ -868,7 +874,7 @@ fn reader_loop(
                     }
                 }
             }
-            Err(ref e) if e.to_string().contains("timeout") => {
+            Err(WireDeskError::Transport(ref message)) if message.contains("timeout") => {
                 // Silent disconnect: host quit / crash / cable yanked on the
                 // remote side leaves our local fd open, so `recv()` only ever
                 // times out (no fatal error) and the writer's heartbeats sink
@@ -937,7 +943,7 @@ fn reader_loop(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::exec_bridge::ExecSlotGuard;
     use std::collections::VecDeque;
@@ -949,6 +955,7 @@ mod tests {
     /// What a scripted `recv()` should do next.
     enum Step {
         Protocol,
+        Error(WireDeskError),
         Valid(Packet),
         Fatal,
     }
@@ -990,6 +997,7 @@ mod tests {
             let step = self.steps.lock().unwrap().pop_front();
             match step {
                 Some(Step::Protocol) => Err(WireDeskError::Protocol("scripted bad frame".into())),
+                Some(Step::Error(error)) => Err(error),
                 Some(Step::Valid(p)) => Ok(p),
                 Some(Step::Fatal) => Err(WireDeskError::Transport("scripted fatal".into())),
                 None => {
@@ -1044,6 +1052,28 @@ mod tests {
             host_info: Arc::new(Mutex::new(None)),
         };
         (ctx, rx)
+    }
+
+    /// Drive the real reader synchronously, including the error path. Never
+    /// wait for a live link or let an exhausted script spin on idle timeouts.
+    pub(crate) fn read_script(slots: &exec_bridge::ShellSlots, inputs: Vec<Result<Packet>>) {
+        let (mut ctx, _rx) = test_ctx();
+        ctx.shell_slots = slots.clone();
+        let (tx, _events) = mpsc::channel();
+        let mut steps: Vec<_> = inputs
+            .into_iter()
+            .map(|r| match r {
+                Ok(p) => Step::Valid(p),
+                Err(e) => Step::Error(e),
+            })
+            .collect();
+        steps.push(Step::Fatal);
+        reader_thread(
+            Box::new(ScriptedTransport::new(steps, true)),
+            tx,
+            Arc::new(AtomicBool::new(false)),
+            ctx,
+        );
     }
 
     /// A scripted HelloAck — drives the reader's handshake-complete path so
@@ -1172,10 +1202,10 @@ mod tests {
         let (events_tx, events_rx) = mpsc::channel();
         let shutdown = Arc::new(AtomicBool::new(false));
 
-        // Exactly threshold Protocol errors → reader should detect storm and
-        // emit a Disconnected event, then exit.
+        // Even a protocol error mentioning "timeout" must count towards
+        // the storm threshold, not disappear as an idle tick.
         let steps: Vec<Step> = (0..DEFAULT_STORM_THRESHOLD)
-            .map(|_| Step::Protocol)
+            .map(|_| Step::Error(WireDeskError::Protocol("invalid timeout field".into())))
             .collect();
         let transport = Box::new(ScriptedTransport::new(steps, true));
 
@@ -1776,6 +1806,49 @@ mod tests {
         let (tx, rx) = mpsc::channel::<ExecEvent>();
         let guard = ExecSlotGuard::install(slot, tx);
         (rx, guard)
+    }
+
+    #[test]
+    fn reader_reports_lost_frames_in_exec_order_without_pty_fallback() {
+        let slots = exec_bridge::ShellSlots::new();
+        let (pty, _pg) = install(&slots.pty);
+        let protocol = || Err(WireDeskError::Protocol("bad frame".into()));
+        for legacy in [false, true] {
+            slots.legacy_fallback.store(legacy, Ordering::Relaxed);
+            read_script(&slots, vec![protocol()]);
+            let (exec, _eg) = install(&slots.exec);
+            read_script(
+                &slots,
+                vec![
+                    Err(WireDeskError::Transport("recv timeout".into())),
+                    Ok(Packet::new(Message::ShellOutput { data: vec![1] }, 0)),
+                    protocol(),
+                    Ok(Packet::new(Message::ShellOutput { data: vec![2] }, 0)),
+                    Err(WireDeskError::Transport(
+                        "recv timeout (partial frame abandoned)".into(),
+                    )),
+                    Ok(Packet::new(Message::ShellExit { code: 0 }, 0)),
+                ],
+            );
+            assert_eq!(
+                exec.try_iter().collect::<Vec<_>>(),
+                [
+                    ExecEvent::ShellOutput(vec![1]),
+                    ExecEvent::FrameLost,
+                    ExecEvent::ShellOutput(vec![2]),
+                    ExecEvent::FrameLost,
+                    ExecEvent::ShellExit(0),
+                ]
+            );
+            read_script(
+                &slots,
+                vec![Err(WireDeskError::Transport(
+                    "BLE reassembly: invalid fragment".into(),
+                ))],
+            );
+            assert_eq!(exec.try_iter().collect::<Vec<_>>(), [ExecEvent::FrameLost]);
+            assert!(pty.try_recv().is_err());
+        }
     }
 
     #[test]

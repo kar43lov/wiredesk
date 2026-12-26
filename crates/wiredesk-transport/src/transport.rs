@@ -1,5 +1,21 @@
-use wiredesk_core::error::Result;
+use wiredesk_core::error::{Result, WireDeskError};
 use wiredesk_protocol::packet::Packet;
+
+// Keep the existing transport error categories: an abandoned partial frame
+// is also an idle tick for the link supervisor, a BLE reassembly error ends
+// the link, and a bad COBS/packet frame counts towards the storm threshold.
+pub(crate) const PARTIAL_FRAME_TIMEOUT: &str = "recv timeout (partial frame abandoned)";
+pub(crate) const BLE_REASSEMBLY: &str = "BLE reassembly: ";
+
+/// Did recv discard a frame, as opposed to just waiting on a quiet link?
+/// The opcode of a damaged frame cannot be trusted.
+pub fn discarded_frame(error: &WireDeskError) -> bool {
+    match error {
+        WireDeskError::Protocol(_) => true,
+        WireDeskError::Transport(m) => m == PARTIAL_FRAME_TIMEOUT || m.starts_with(BLE_REASSEMBLY),
+        _ => false,
+    }
+}
 
 pub trait Transport: Send {
     fn send(&mut self, packet: &Packet) -> Result<()>;
@@ -44,5 +60,32 @@ impl Transport for Box<dyn Transport> {
     }
     fn try_clone(&self) -> Result<Box<dyn Transport>> {
         (**self).try_clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bluetooth::fragment::Reassembler;
+
+    #[test]
+    fn ble_frame_errors_are_distinct_from_an_idle_or_closed_link() {
+        let err = Reassembler::new().feed_chunk(&[]).unwrap_err();
+        assert!(discarded_frame(&WireDeskError::Transport(format!(
+            "{BLE_REASSEMBLY}{err}"
+        ))));
+        for msg in [
+            "BLE packet parse: bad magic",
+            "BLE COBS decode: truncated data",
+        ] {
+            assert!(discarded_frame(&WireDeskError::Protocol(msg.into())));
+        }
+        for msg in [
+            "recv timeout",
+            "disconnected",
+            "BLE notification channel closed",
+        ] {
+            assert!(!discarded_frame(&WireDeskError::Transport(msg.into())));
+        }
     }
 }
