@@ -32,6 +32,18 @@ fn terminate_multiline_ps(payload: String) -> String {
     payload
 }
 
+/// Keep the closing brace out of a possible final line comment. A literal
+/// hash inside a string only costs us a continuation line. Leave all other
+/// commands on the normal single-line path without parsing PowerShell here.
+fn ps_block_separator(cmd: &str) -> char {
+    let tail = cmd.rsplit_once('\n').map_or(cmd, |(_, tail)| tail);
+    if tail.contains('#') {
+        '\n'
+    } else {
+        ' '
+    }
+}
+
 /// Build the `<command>; <emit-sentinel>` payload for the runner.
 ///
 /// PowerShell variant:
@@ -42,12 +54,14 @@ fn terminate_multiline_ps(payload: String) -> String {
 ///     `__WD_DONE_<uuid>__` (no integer tail), which `parse_sentinel`
 ///     correctly rejects → runner hangs to `--timeout`. This was the
 ///     root cause of the very first sentinel-never-arrives bug.
-///   - `try { <cmd> } catch { $LASTEXITCODE = 1 }` — catches *terminating*
+///   - `try { . { <cmd> } } catch { $LASTEXITCODE = 1 }` — catches *terminating*
 ///     errors (`Get-Item /nonexistent`, mistyped cmdlet) so the
 ///     sentinel still emits. Without try/catch, a terminating error
 ///     skips the trailing statement.
-///   - The trailing string is just emitted to the success stream;
-///     PS prints it on its own line via implicit Write-Output.
+///   - Dot-sourcing a block lets `return` finish just that invocation
+///     without hiding assignments to `$LASTEXITCODE` in a child scope.
+///   - Both markers use implicit Write-Output. This keeps the payload
+///     within its previous size, even with the extra block.
 ///
 /// Bash variant uses `$?` — bash always sets it after every command,
 /// terminating or not. Bash also continues past a non-zero exit in a
@@ -71,7 +85,9 @@ pub fn format_command(uuid: &uuid::Uuid, kind: ShellKind, cmd: &str) -> String {
         // the shell printed before READY is pre-command noise by
         // definition, so it can be dropped on sight instead of timed out.
         ShellKind::PowerShell => terminate_multiline_ps(format!(
-            "$LASTEXITCODE=0; $ErrorActionPreference='Stop'; Write-Output \"__WD_READY_{uuid}__\"; try {{ {cmd} }} catch {{ $LASTEXITCODE=1 }}; \"__WD_DONE_{uuid}__$LASTEXITCODE\"\n"
+            "$LASTEXITCODE=0; $ErrorActionPreference='Stop'; \"__WD_READY_{uuid}__\"; \
+             try {{ . {{ {cmd}{sep}}} }} catch {{ $LASTEXITCODE=1 }}; \"__WD_DONE_{uuid}__$LASTEXITCODE\"\n",
+            sep = ps_block_separator(cmd)
         )),
         // Bash sandwich: READY marker BEFORE the command and DONE
         // sentinel AFTER. READY is the lower-bound that lets
@@ -307,10 +323,10 @@ pub fn format_compressed_command(uuid: &uuid::Uuid, kind: ShellKind, cmd: &str) 
         ),
         ShellKind::PowerShell => terminate_multiline_ps(format!(
             "[Console]::OutputEncoding = [Text.Encoding]::UTF8; \
-             Write-Output \"__WD_READY_{uuid}__\"; \
+             \"__WD_READY_{uuid}__\"; \
              $LASTEXITCODE=0; $ErrorActionPreference='Stop'; \
              $wdLines=$null; $wdError=''; \
-             try {{ & {{ {cmd} }} 2>&1 | Out-String -Stream -OutVariable wdLines > $null }} \
+             try {{ & {{ {cmd}{sep}}} 2>&1 | Out-String -Stream -OutVariable wdLines > $null }} \
              catch {{ $wdError=$_.ToString(); $LASTEXITCODE=1 }} finally {{ \
              $rc = $LASTEXITCODE; \
              $out = if ($wdLines.Count) {{ ($wdLines -join [char]10) + [char]10 }} else {{ '' }}; \
@@ -320,7 +336,8 @@ pub fn format_compressed_command(uuid: &uuid::Uuid, kind: ShellKind, cmd: &str) 
              $bytes = [Text.Encoding]::UTF8.GetBytes($out + \"__WD_RC__\" + $rc + \"__\"); \
              $gz.Write($bytes, 0, $bytes.Length); $gz.Close(); \
              Write-Output ([Convert]::ToBase64String($ms.ToArray())) }}; \
-             Write-Output \"__WD_DONE_{uuid}__0\"\n"
+             Write-Output \"__WD_DONE_{uuid}__0\"\n",
+            sep = ps_block_separator(cmd)
         )),
     }
 }
@@ -475,6 +492,49 @@ mod tests {
     // --- format_command ---
 
     #[test]
+    fn powershell_trailing_hash_cannot_hide_the_closing_brace() {
+        let uuid = uuid::Uuid::nil();
+        for wrapper in [format_command, format_compressed_command] {
+            for cmd in ["Write-Output foo # note", "'line'\nreturn 'C#' # note"] {
+                let payload = wrapper(&uuid, ShellKind::PowerShell, cmd);
+                assert!(payload.contains(&format!("{cmd}\n}}")));
+                assert!(payload.ends_with("\n\n"));
+            }
+            let payload = wrapper(&uuid, ShellKind::PowerShell, "Write-Output foo");
+            assert!(payload.contains("Write-Output foo }"));
+            assert_eq!(payload.matches('\n').count(), 1);
+        }
+    }
+
+    #[test]
+    fn powershell_wrappers_do_not_push_commands_over_the_host_spill_limit() {
+        use wiredesk_protocol::packet::MAX_PAYLOAD;
+        // Sizes in bytes before the return fix, including markers and LF.
+        // The host checks the entire payload, not just the user's script.
+        let uuid = uuid::Uuid::nil();
+        for (index, wrapper) in [format_command, format_compressed_command]
+            .into_iter()
+            .enumerate()
+        {
+            let overhead = [214, 869][index];
+            for old_len in [MAX_PAYLOAD - 1, MAX_PAYLOAD, MAX_PAYLOAD + 1] {
+                for suffix in ["", " # note"] {
+                    let cmd = format!(
+                        "'{}'{suffix}",
+                        "x".repeat(old_len - overhead - 2 - suffix.len())
+                    );
+                    let payload = wrapper(&uuid, ShellKind::PowerShell, &cmd);
+                    assert!(payload.contains(&cmd));
+                    assert!(payload.len() <= old_len);
+                    // The host keeps these two slices as the echo fingerprint.
+                    assert!(payload[..192].contains(&format!("__WD_READY_{uuid}__")));
+                    assert!(payload[payload.len() - 192..].contains(&format!("__WD_DONE_{uuid}__")));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn format_command_powershell_wraps_in_try_catch() {
         let uuid = uuid::Uuid::nil();
         let s = format_command(&uuid, ShellKind::PowerShell, "Get-ChildItem");
@@ -483,7 +543,7 @@ mod tests {
             "PS payload must pre-init $LASTEXITCODE so cmdlet success → 0: {s}"
         );
         assert!(
-            s.contains("try { Get-ChildItem }"),
+            s.contains("try { . { Get-ChildItem } }"),
             "PS payload must wrap cmd in try/catch: {s}"
         );
         assert!(
