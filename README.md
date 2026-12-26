@@ -344,7 +344,9 @@ wd --exec --compress --ssh prod-box "docker logs --tail 5000 app.main 2>&1"
 
 This skips raw mode and the interactive bridge entirely. The CLI sends the command wrapped in a UUID-tagged sentinel and reads the host's output until that sentinel line is seen, strips the prompt / banner / echoed command, and exits with the same code the command produced.
 
-`--compress` opts into gzip+base64 wrapping of stdout on the host (5–10× speedup on text-heavy output like logs / JSON dumps); `_search` results, `kubectl describe`, `Get-EventLog -Newest N` all benefit. Stdout is byte-for-byte identical to the non-compress path so `| grep`/`| jq` keep working. Both bash (`--ssh`) and PowerShell host-direct paths are supported. Skip for binary output (no ratio gain) or short outputs (~0.5 s overhead). Decode failures surface as exit 125.
+`--compress` sends large text results such as logs or JSON over the link as gzip and base64. It works with host PowerShell and with bash over `--ssh`. PowerShell writes text with LF line endings in both modes. Compression buffers the result, so skip it for short responses or when you need live output. Decode failures return 125. See the [usage guide](docs/wd-exec-usage.md) for the limits of PowerShell input encoding.
+
+An explicit PowerShell `exit` keeps the preceding output and the process status, including with `--compress`. Update both the client and the host to get the complete output of a fast-exiting process. If a descendant keeps an output pipe open, `--timeout` still limits the wait.
 
 The PowerShell wrapper normalises exit codes, which is what makes `--exec` scriptable:
 

@@ -734,6 +734,7 @@ impl<T: Transport, I: InputInjector> Session<T, I> {
         // packet per read wastes both the budget and a transport write each.
         let mut output: Vec<u8> = Vec::new();
         let mut exit_code: Option<i32> = None;
+        let mut readers_done = false;
 
         {
             let proc = match slot {
@@ -752,7 +753,10 @@ impl<T: Transport, I: InputInjector> Session<T, I> {
                         break;
                     }
                     Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        readers_done = true;
+                        break;
+                    }
                 }
             }
         }
@@ -784,8 +788,15 @@ impl<T: Transport, I: InputInjector> Session<T, I> {
             self.note_pty_activity();
         }
 
-        // Detect process exit even if we didn't get an Exit event
-        if exit_code.is_none() {
+        // A pipe child can exit while its stdout and stderr threads still
+        // have work, or with several ticks' worth of output already queued.
+        // Only Disconnected proves both senders are gone and the queue is
+        // empty. An inherited handle is bounded by the caller's timeout and
+        // ShellClose. ConPTY can keep its reader open until we drop the
+        // master, so poll it once this tick has drained the available data.
+        if exit_code.is_none()
+            && (readers_done || (slot == ShellSlot::Pty && output.len() < budget))
+        {
             exit_code = match slot {
                 ShellSlot::Exec => self.exec.as_mut().and_then(|sh| sh.try_exit_code()),
                 ShellSlot::Pty => self.pty.as_mut().and_then(|p| p.proc.try_exit_code()),
@@ -2015,6 +2026,140 @@ mod tests {
             "one tick ships the byte budget in whole reads, got {bytes}"
         );
         assert_eq!(packets, bytes.div_ceil(MAX_PAYLOAD), "full packets only");
+    }
+
+    /// Keep a reader alive after the process has exited. Real stdout and
+    /// stderr readers can still be queued on the scheduler at this point.
+    fn exited_exec_with_reader(
+        session: &mut Session<MockTransport, MockInjector>,
+    ) -> std::sync::mpsc::Sender<ShellEvent> {
+        let tx = session.exec_events_for_test();
+        let proc = session.exec.as_mut().unwrap();
+        assert!(proc.write(b"exit 23\n".to_vec()));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(code) = proc.try_exit_code() {
+                assert_eq!(code, 23);
+                return tx;
+            }
+            assert!(Instant::now() < deadline, "test shell did not exit");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn exec_exit_follows_all_budgets_and_the_last_reader() {
+        let (mut session, mut client) = setup();
+        connect(&mut session, &mut client);
+        let first = exited_exec_with_reader(&mut session);
+        let last = first.clone();
+        let expected = vec![b'x'; 2 * PUMP_BUDGET];
+        for chunk in expected.chunks(MAX_PAYLOAD) {
+            first.send(ShellEvent::Output(chunk.to_vec())).unwrap();
+        }
+        drop(first);
+
+        for _ in 0..2 {
+            session.pump_slot(ShellSlot::Exec).unwrap();
+            let mut got = Vec::new();
+            while let Some(p) = client.recv_timeout(Duration::from_millis(10)) {
+                let Message::ShellOutput { data } = p.message else {
+                    panic!("status overtook buffered output")
+                };
+                got.extend(data);
+            }
+            assert_eq!(got.len(), PUMP_BUDGET);
+            assert!(got.iter().all(|&b| b == b'x'));
+        }
+
+        // A quiet queue is not EOF, even after a long scheduling delay.
+        session.pump_slot(ShellSlot::Exec).unwrap();
+        assert!(client.recv_timeout(Duration::from_millis(280)).is_none());
+        session.pump_slot(ShellSlot::Exec).unwrap();
+        assert!(session.has_exec_shell());
+        last.send(ShellEvent::Output(b"last\n".to_vec())).unwrap();
+        drop(last);
+        session.pump_slot(ShellSlot::Exec).unwrap();
+        assert_eq!(
+            client.recv_timeout(Duration::from_secs(1)).unwrap().message,
+            Message::ShellOutput {
+                data: b"last\n".to_vec()
+            }
+        );
+        assert_eq!(
+            client.recv_timeout(Duration::from_secs(1)).unwrap().message,
+            Message::ShellExit { code: 23 }
+        );
+        assert!(!session.has_exec_shell());
+    }
+
+    #[test]
+    fn exec_exit_with_an_inherited_pipe_can_be_cancelled_and_reopened() {
+        let (mut session, mut client) = setup();
+        connect(&mut session, &mut client);
+        let inherited = exited_exec_with_reader(&mut session);
+        session.pump_slot(ShellSlot::Exec).unwrap();
+        assert!(session.has_exec_shell());
+
+        // The CLI sends ShellClose on timeout even if an inherited handle
+        // is preventing EOF. No bytes from it may reach the next command.
+        session
+            .handle_packet(Packet::new(Message::ShellClose, 1))
+            .unwrap();
+        assert_eq!(
+            client.recv_timeout(Duration::from_secs(1)).unwrap().message,
+            Message::ShellClosed
+        );
+        assert!(inherited.send(ShellEvent::Output(vec![1])).is_err());
+        session
+            .handle_packet(Packet::new(
+                Message::ShellOpen {
+                    shell: String::new(),
+                },
+                2,
+            ))
+            .unwrap();
+        assert!(session.has_exec_shell());
+        session.exec_kill();
+    }
+
+    #[test]
+    fn exec_exit_respects_shared_budget_and_disconnect() {
+        let (mut host, mut client) = MockTransport::pair();
+        host.set_buffers_sends(true);
+        let mut session = Session::new(host, MockInjector::default(), "h".into(), 1920, 1080);
+        connect(&mut session, &mut client);
+        let tx = exited_exec_with_reader(&mut session);
+        session.inject_pty_for_test(false, "");
+        session
+            .handle_packet(Packet::new(Message::RxProgress { bytes: 0 }, 1))
+            .unwrap();
+        let budget = session.exec_budget_at(Instant::now());
+        assert_eq!(budget, PUMP_BUDGET_EXEC_SHARED);
+        // End the tick on a whole read that overshoots the budget.
+        let chunk = 1000;
+        let first = budget.div_ceil(chunk);
+        for _ in 0..=first {
+            tx.send(ShellEvent::Output(vec![1; chunk])).unwrap();
+        }
+        session.pump_slot(ShellSlot::Exec).unwrap();
+        assert_eq!(drain_exec_output(&mut client), first * chunk);
+        assert!(session.has_exec_shell());
+        assert_eq!(session.exec_budget_at(Instant::now()), 0);
+        session.pump_slot(ShellSlot::Exec).unwrap();
+        assert!(client.recv_timeout(Duration::from_millis(10)).is_none());
+        let bytes = session.flow.sent;
+        session
+            .handle_packet(Packet::new(Message::RxProgress { bytes }, 2))
+            .unwrap();
+        session.pump_slot(ShellSlot::Exec).unwrap();
+        assert_eq!(drain_exec_output(&mut client), chunk);
+        assert!(session.has_exec_shell());
+        session
+            .handle_packet(Packet::new(Message::Disconnect, 3))
+            .unwrap();
+        assert!(!session.has_exec_shell() && !session.has_pty_shell());
+        assert!(tx.send(ShellEvent::Output(vec![1])).is_err());
     }
 
     /// Exec output bytes (`ShellOutput` only) the client end has received so far.

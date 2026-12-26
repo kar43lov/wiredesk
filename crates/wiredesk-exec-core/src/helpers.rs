@@ -290,9 +290,11 @@ pub fn is_remote_prompt(line: &str) -> bool {
 /// the sentinel guarantees `\n` boundary so the last base64 line
 /// can't glue onto `__WD_DONE_`.
 ///
-/// PowerShell variant appends the rc-marker to `$out` before
-/// `[Text.Encoding]::UTF8.GetBytes`, then gzips and emits as one
-/// base64 string. `[Console]::OutputEncoding = UTF8` is harmless
+/// PowerShell collects formatted lines as they arrive. A plain assignment
+/// from Out-String loses the entire prefix if the pipeline throws or exits.
+/// The finally block runs even on explicit exit, but DONE then does not:
+/// the runner uses the status of the shell process in that case.
+/// `[Console]::OutputEncoding = UTF8` is harmless
 /// here (sentinel is ASCII), kept for symmetry. Non-ASCII source
 /// literals (e.g. Cyrillic in script text) parse via PS console
 /// input encoding before this line runs and arrive as mojibake —
@@ -307,13 +309,17 @@ pub fn format_compressed_command(uuid: &uuid::Uuid, kind: ShellKind, cmd: &str) 
             "[Console]::OutputEncoding = [Text.Encoding]::UTF8; \
              Write-Output \"__WD_READY_{uuid}__\"; \
              $LASTEXITCODE=0; $ErrorActionPreference='Stop'; \
-             try {{ $out = & {{ {cmd} }} 2>&1 | Out-String }} catch {{ $out = $_.ToString(); $LASTEXITCODE=1 }}; \
+             $wdLines=$null; $wdError=''; \
+             try {{ & {{ {cmd} }} 2>&1 | Out-String -Stream -OutVariable wdLines > $null }} \
+             catch {{ $wdError=$_.ToString(); $LASTEXITCODE=1 }} finally {{ \
              $rc = $LASTEXITCODE; \
+             $out = if ($wdLines.Count) {{ ($wdLines -join [char]10) + [char]10 }} else {{ '' }}; \
+             $out = ($out + $wdError).Replace(\"`r`n\",\"`n\"); \
              $ms = New-Object System.IO.MemoryStream; \
              $gz = New-Object System.IO.Compression.GZipStream($ms, [System.IO.Compression.CompressionMode]::Compress); \
              $bytes = [Text.Encoding]::UTF8.GetBytes($out + \"__WD_RC__\" + $rc + \"__\"); \
              $gz.Write($bytes, 0, $bytes.Length); $gz.Close(); \
-             Write-Output ([Convert]::ToBase64String($ms.ToArray())); \
+             Write-Output ([Convert]::ToBase64String($ms.ToArray())) }}; \
              Write-Output \"__WD_DONE_{uuid}__0\"\n"
         )),
     }
@@ -921,8 +927,8 @@ mod tests {
         assert!(out.contains(&format!("__WD_READY_{uuid}__")));
         assert!(out.contains("$LASTEXITCODE=0"));
         assert!(out.contains("$ErrorActionPreference='Stop'"));
-        assert!(out.contains("try { $out = & { Get-ChildItem } 2>&1 | Out-String }"));
-        assert!(out.contains("catch { $out = $_.ToString(); $LASTEXITCODE=1 }"));
+        assert!(out.contains("& { Get-ChildItem } 2>&1 | Out-String -Stream -OutVariable wdLines"));
+        assert!(out.contains("catch { $wdError=$_.ToString(); $LASTEXITCODE=1 } finally {"));
         assert!(out.contains("System.IO.Compression.GZipStream"));
         assert!(out.contains("[Convert]::ToBase64String"));
         // PS wrapper appends __WD_RC__$rc__ to $out before encoding.

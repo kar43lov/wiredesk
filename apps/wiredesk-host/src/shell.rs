@@ -313,6 +313,7 @@ fn stream_to_channel<R: Read>(mut reader: R, tx: mpsc::Sender<ShellEvent>) {
                     break;
                 }
             }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
     }
