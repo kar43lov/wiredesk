@@ -33,8 +33,8 @@ use std::time::Duration;
 
 use wiredesk_exec_core::{
     ipc::{
-        read_connect, read_packet_frame, write_packet_frame, write_response, IpcConnect,
-        IpcInteractiveOpen, IpcRequest, IpcResponse,
+        read_connect, read_packet_frame, relay_reader, write_packet_frame, write_response,
+        IpcConnect, IpcInteractiveOpen, IpcRequest, IpcResponse,
     },
     ExecError, ExecEvent, ExecTransport,
 };
@@ -276,10 +276,9 @@ fn dispatch_connection(
     }
 }
 
-/// The companion owns only this packet route, never a shell lock. Closing
-/// either side closes both socket halves, joins the input pump, then resets
-/// host streams BEFORE releasing ownership, so an old reset cannot race a
-/// newly accepted companion.
+/// The companion owns only this packet route, never a shell lock. Stop
+/// the input pump before resetting host streams and releasing ownership,
+/// so an old reset cannot race a newly accepted companion.
 fn handle_browser_connection(
     mut stream: UnixStream,
     outgoing: mpsc::Sender<Packet>,
@@ -367,14 +366,12 @@ fn handle_browser_connection(
     {
         return;
     }
-    let Ok(mut reader) = stream.try_clone() else {
+    let alive = Arc::new(AtomicBool::new(true));
+    let watch = alive.clone();
+    let Ok(mut reader) = relay_reader(&stream, move || !watch.load(Ordering::Acquire)) else {
         return;
     };
-    if reader.set_read_timeout(None).is_err() {
-        return;
-    }
     let input_outgoing = outgoing.clone();
-    let alive = Arc::new(AtomicBool::new(true));
     let input_alive = alive.clone();
     let input_link = link_up.clone();
     let input_slot = slots.browser.clone();
@@ -416,7 +413,7 @@ fn handle_browser_connection(
         }
     }
     alive.store(false, Ordering::Release);
-    let _ = stream.shutdown(Shutdown::Both);
+    let _ = stream.shutdown(Shutdown::Write);
     let _ = input_thread.join();
     if let Ok(slot) = slots.browser.lock() {
         if slot.as_ref().is_some_and(|(owner, _)| *owner == id) && link_up.load(Ordering::Acquire) {
@@ -966,9 +963,23 @@ fn handle_interactive_connection(
             return;
         }
     }
-    // Restore blocking reads for the async reader thread below (teardown unblocks
-    // it via socket shutdown, not a timeout).
-    let _ = stream.set_read_timeout(None);
+    // Prepare both socket halves before opening a host shell. Setup
+    // failures must not leave the remote slot occupied.
+    let stop = Arc::new(AtomicBool::new(false));
+    let watch = stop.clone();
+    let mut read_stream = match relay_reader(&stream, move || watch.load(Ordering::Acquire)) {
+        Ok(reader) => reader,
+        Err(e) => {
+            log::warn!("IPC interactive: reader setup failed: {e}; aborting");
+            return;
+        }
+    };
+    // A terminal that stops draining output must not hold the owner guard
+    // indefinitely and prevent subsequent interactive sessions.
+    if let Err(e) = stream.set_write_timeout(Some(Duration::from_secs(15))) {
+        log::warn!("IPC interactive: set_write_timeout failed: {e}; aborting");
+        return;
+    }
 
     // 6. NOW originate the single open — any host output arrives strictly
     //    after the HelloAck (the term does NOT send its own; plan-review
@@ -995,100 +1006,58 @@ fn handle_interactive_connection(
         return;
     }
 
-    // 6. Split the socket: the original fd is read (blocking) by the reader
-    //    thread; a write clone is used by this thread's main pump. The Hello
-    //    handshake above already ran synchronously on `stream`, so the reader no
-    //    longer writes to the socket — only the main pump does; the Mutex wrapper
-    //    is retained as a simple owned write handle.
-    let read_stream = stream;
-    let write_stream = match read_stream.try_clone() {
-        Ok(s) => {
-            // Bound socket writes so a wedged term (SIGSTOP'd `wd`, hung
-            // terminal that stops draining) can't fill the kernel send buffer
-            // and block the pump forever mid-`write_all` while holding the
-            // owner guard — that would poison the shell channel (every later
-            // `wd` refused "shell busy") and grow `event_rx` unbounded. On a
-            // write timeout the pump returns Err, breaks, and teardown frees
-            // the channel. 15s is far above any healthy local-socket write.
-            let _ = s.set_write_timeout(Some(Duration::from_secs(15)));
-            Arc::new(Mutex::new(s))
-        }
-        Err(e) => {
-            log::warn!("IPC interactive: stream try_clone failed: {e}; aborting");
-            return;
-        }
-    };
-
-    let stop = Arc::new(AtomicBool::new(false));
-
-    // Reader thread: socket → wire. Blocks on read_packet_frame; the teardown
-    // below shuts the socket down to unblock it (avoids a mid-frame read-timeout
-    // desync). It NEVER forwards ShellClose/Disconnect to the wire — teardown
-    // emits the single host-side ShellClose.
+    // Reader thread: socket → wire. Never forward ShellClose/Disconnect:
+    // teardown emits the single host-side close.
     let reader = {
         let r_stop = stop.clone();
         let r_outgoing = outgoing_tx.clone();
-        let r_dual = dual;
-        let mut rs = read_stream;
         thread::spawn(move || {
-            while !r_stop.load(Ordering::Relaxed) {
-                match read_packet_frame(&mut rs) {
-                    // The term speaks one dialect — the pre-two-slot one — and
-                    // never learns otherwise (it is unchanged by this feature).
-                    // Against a dual host its stdin is re-addressed here, so
-                    // the console's keystrokes ride `PtyInput` and can never be
-                    // confused with an exec run's `ShellInput`. `PtyResize` is
-                    // shared by both generations and goes as-is.
-                    Ok(pkt) => {
-                        let pkt = if r_dual {
-                            let seq = pkt.seq;
-                            match pkt.message {
-                                Message::ShellInput { data } => {
-                                    Packet::new(Message::PtyInput { data }, seq)
-                                }
-                                // Rebuilt rather than forwarded, but with the
-                                // same seq — nothing downstream reads it, and
-                                // an altered one would only confuse a log.
-                                message => Packet::new(message, seq),
-                            }
-                        } else {
-                            // Legacy path untouched: the term's packet goes to
-                            // the wire exactly as it arrived, as it always did.
-                            pkt
-                        };
-                        match pkt.message {
-                            // Hello was already answered synchronously before the PTY
-                            // opened; GUI owns heartbeat — drop both.
-                            Message::Hello { .. } | Message::Heartbeat => {}
-                            Message::ShellClose | Message::Disconnect => {
-                                r_stop.store(true, Ordering::Relaxed);
-                                break;
-                            }
-                            // clippy 1.98 wants this folded into a match guard, but
-                            // the guard would have to move `pkt` into `send`, which
-                            // match guards cannot do (E0382). The lint's own
-                            // suggestion does not compile — verified 2026-09-04.
-                            #[allow(clippy::collapsible_match)]
-                            Message::ShellInput { .. }
-                            | Message::PtyInput { .. }
-                            | Message::PtyResize { .. } => {
-                                if r_outgoing.send(pkt).is_err() {
-                                    r_stop.store(true, Ordering::Relaxed);
-                                    break;
-                                }
-                            }
-                            // Any other message type from the term is unexpected on
-                            // the interactive path — ignore rather than forward.
-                            _ => {}
+            // EOF, cancellation and decoding errors all end this relay.
+            while let Ok(pkt) = read_packet_frame(&mut read_stream) {
+                // A dual host routes console input to its dedicated PTY.
+                // The terminal keeps speaking the original IPC dialect.
+                if r_stop.load(Ordering::Acquire) {
+                    break;
+                }
+                let pkt = if dual {
+                    let seq = pkt.seq;
+                    match pkt.message {
+                        Message::ShellInput { data } => {
+                            Packet::new(Message::PtyInput { data }, seq)
+                        }
+                        // Rebuilt rather than forwarded, but with the
+                        // same seq — nothing downstream reads it, and
+                        // an altered one would only confuse a log.
+                        message => Packet::new(message, seq),
+                    }
+                } else {
+                    // Legacy path untouched: the term's packet goes to
+                    // the wire exactly as it arrived, as it always did.
+                    pkt
+                };
+                match pkt.message {
+                    // Hello was already answered synchronously before the PTY
+                    // opened; GUI owns heartbeat — drop both.
+                    Message::Hello { .. } | Message::Heartbeat => {}
+                    Message::ShellClose | Message::Disconnect => break,
+                    // clippy 1.98 wants this folded into a match guard, but
+                    // the guard would have to move `pkt` into `send`, which
+                    // match guards cannot do (E0382). The lint's own
+                    // suggestion does not compile — verified 2026-09-04.
+                    #[allow(clippy::collapsible_match)]
+                    Message::ShellInput { .. }
+                    | Message::PtyInput { .. }
+                    | Message::PtyResize { .. } => {
+                        if r_outgoing.send(pkt).is_err() {
+                            break;
                         }
                     }
-                    // EOF / socket shutdown / decode error — term is gone.
-                    Err(_) => {
-                        r_stop.store(true, Ordering::Relaxed);
-                        break;
-                    }
+                    // Any other message type from the term is unexpected on
+                    // the interactive path — ignore rather than forward.
+                    _ => {}
                 }
             }
+            r_stop.store(true, Ordering::Release);
         })
     };
 
@@ -1099,29 +1068,23 @@ fn handle_interactive_connection(
             // with a synth Disconnect so its reader exits cleanly instead of
             // hanging on a wire that will never answer (AC6).
             log::info!("IPC interactive: link down mid-session — sending synth Disconnect");
-            if let Ok(mut w) = write_stream.lock() {
-                let _ = write_packet_frame(&mut *w, &Packet::new(Message::Disconnect, 0));
-            }
+            let _ = write_packet_frame(&mut stream, &Packet::new(Message::Disconnect, 0));
             break;
         }
-        if stop.load(Ordering::Relaxed) {
+        if stop.load(Ordering::Acquire) {
             break;
         }
         match event_rx.recv_timeout(Duration::from_millis(100)) {
             Ok(ExecEvent::ShellOutput(data)) => {
-                if let Ok(mut w) = write_stream.lock() {
-                    if write_packet_frame(&mut *w, &Packet::new(Message::ShellOutput { data }, 0))
-                        .is_err()
-                    {
-                        break;
-                    }
+                if write_packet_frame(&mut stream, &Packet::new(Message::ShellOutput { data }, 0))
+                    .is_err()
+                {
+                    break;
                 }
             }
             Ok(ExecEvent::ShellExit(code)) => {
-                if let Ok(mut w) = write_stream.lock() {
-                    let _ =
-                        write_packet_frame(&mut *w, &Packet::new(Message::ShellExit { code }, 0));
-                }
+                let _ =
+                    write_packet_frame(&mut stream, &Packet::new(Message::ShellExit { code }, 0));
                 break;
             }
             // Acknowledgement of somebody's `ShellClose` - possibly this
@@ -1137,12 +1100,10 @@ fn handle_interactive_connection(
                 // follows them. Forward the error to the term, then break so
                 // teardown runs — otherwise the owner guard stays held and the
                 // channel is stuck "shell busy" until the user manually Ctrl+]s.
-                if let Ok(mut w) = write_stream.lock() {
-                    let _ = write_packet_frame(
-                        &mut *w,
-                        &Packet::new(Message::Error { code: 0, msg }, 0),
-                    );
-                }
+                let _ = write_packet_frame(
+                    &mut stream,
+                    &Packet::new(Message::Error { code: 0, msg }, 0),
+                );
                 break;
             }
             Ok(ExecEvent::Idle | ExecEvent::FrameLost) => {}
@@ -1151,20 +1112,10 @@ fn handle_interactive_connection(
         }
     }
 
-    // Teardown. Signal + shut the socket down to unblock the blocking reader,
-    // join it, then close the host shell so the next session can ShellOpen.
-    stop.store(true, Ordering::Relaxed);
-    // Recover on poison: if a pump panicked while holding the write lock the
-    // guard is poisoned, but we still MUST shut the socket down — it's the only
-    // thing that unblocks the timeout-less reader below (see the reader comment
-    // above). Silently skipping the shutdown on `Err` would hang reader.join()
-    // forever, so `_owner_guard` never drops and every later `wd` is refused
-    // "shell busy" until the GUI restarts. Matches the poison recovery used for
-    // `single_inflight` in handle_connection.
-    {
-        let w = write_stream.lock().unwrap_or_else(|p| p.into_inner());
-        let _ = w.shutdown(std::net::Shutdown::Both);
-    }
+    // Let the reader finish before releasing the slot or sending close.
+    // Only the writer shuts down here (see relay_reader).
+    stop.store(true, Ordering::Release);
+    let _ = stream.shutdown(std::net::Shutdown::Write);
     let _ = reader.join();
     // Close the slot this session actually holds. `PtyClose` is unacknowledged
     // by design — nothing below waits for one, and an ack would only land in
@@ -1182,8 +1133,38 @@ fn handle_interactive_connection(
 
 #[cfg(test)]
 mod tests {
+    // Long enough to span multiple 100 ms cancellation checks.
+    const RELAY_QUIET: Duration = Duration::from_millis(350);
+
+    #[test]
+    fn relay_reader_cancels_mid_frame_even_without_socket_shutdown() {
+        use std::io::Write;
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let watch = stop.clone();
+        let mut reader = relay_reader(&server, move || watch.load(Ordering::Acquire)).unwrap();
+        let (tx, rx) = mpsc::channel();
+        client.write_all(&[0, 0]).unwrap(); // half a length prefix
+        let handle = thread::spawn(move || {
+            let _ = tx.send(read_packet_frame(&mut reader));
+        });
+        assert!(matches!(
+            rx.recv_timeout(RELAY_QUIET),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        // Neither end shuts down the socket. Cancellation alone must work.
+        stop.store(true, Ordering::Release);
+        let err = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("reader stuck after cancellation")
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+        handle.join().unwrap();
+    }
+
     #[test]
     fn browser_relay_keeps_exec_and_pty_routes_and_releases_only_its_own_route() {
+        use std::io::Write;
         let (mut client, server) = UnixStream::pair().unwrap();
         client
             .set_read_timeout(Some(Duration::from_secs(2)))
@@ -1214,8 +1195,11 @@ mod tests {
             read_packet_frame(&mut client).unwrap().message,
             Message::HelloAck { version: 4, .. }
         ));
+        // Pause inside both the length prefix and the packet. A read
+        // timeout must not reset framing or disconnect an idle companion.
+        let mut frame = Vec::new();
         write_packet_frame(
-            &mut client,
+            &mut frame,
             &Packet::new(
                 Message::Browser {
                     stream: 7,
@@ -1227,6 +1211,14 @@ mod tests {
             ),
         )
         .unwrap();
+        for part in [&frame[..2], &frame[2..6]] {
+            client.write_all(part).unwrap();
+            assert!(matches!(
+                rx.recv_timeout(RELAY_QUIET),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ));
+        }
+        client.write_all(&frame[6..]).unwrap();
         assert!(matches!(
             rx.recv_timeout(Duration::from_secs(2)).unwrap().message,
             Message::Browser {
@@ -1302,6 +1294,8 @@ mod tests {
     #[test]
     fn old_browser_handler_cannot_reset_or_clear_new_connection_after_reconnect() {
         let (mut client, server) = UnixStream::pair().unwrap();
+        let timeout = Duration::from_secs(3);
+        client.set_read_timeout(Some(timeout)).unwrap();
         let slots = ShellSlots::new();
         let handler_slots = slots.clone();
         let (outgoing, rx) = mpsc::channel();
@@ -1320,16 +1314,22 @@ mod tests {
                 Arc::new(AtomicBool::new(true)),
             )
         });
-        read_packet_frame(&mut client).unwrap();
+        assert!(matches!(
+            read_packet_frame(&mut client).unwrap().message,
+            Message::HelloAck { version: 4, .. }
+        ));
         slots.forget_host_generation();
         let (new_tx, _new_rx) = mpsc::sync_channel(1);
         *slots.browser.lock().unwrap() = Some((u64::MAX, new_tx));
+        // The old relay must stop on its own while the peer stays open.
+        // Both pumps drop their senders on exit. A stray reset fails too.
+        match rx.recv_timeout(timeout) {
+            Err(mpsc::RecvTimeoutError::Disconnected) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => panic!("old browser relay did not stop"),
+            Ok(_) => panic!("old handler sent into new session"),
+        }
         handle.join().unwrap();
         assert_eq!(slots.browser.lock().unwrap().as_ref().unwrap().0, u64::MAX);
-        assert!(
-            rx.try_recv().is_err(),
-            "old handler sent a reset into new session"
-        );
     }
 
     #[test]
@@ -1906,6 +1906,12 @@ mod tests {
         }
         assert_eq!(current_owner(&owner), ShellOwner::Interactive);
 
+        // An idle terminal stays connected across multiple cancellation checks.
+        assert!(matches!(
+            outgoing_rx.recv_timeout(RELAY_QUIET),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+
         // Heartbeat dropped; ShellInput + PtyResize forwarded to the wire.
         write_packet_frame(&mut client, &Packet::new(Message::Heartbeat, 0)).unwrap();
         write_packet_frame(
@@ -1957,7 +1963,6 @@ mod tests {
             Message::ShellExit { code: 0 }
         ));
 
-        handler.join().expect("handler thread");
         // Teardown: single host-side ShellClose + owner released.
         assert!(matches!(
             outgoing_rx
@@ -1966,6 +1971,7 @@ mod tests {
                 .message,
             Message::ShellClose
         ));
+        handler.join().expect("handler thread");
         assert_eq!(current_owner(&owner), ShellOwner::Idle);
     }
 
@@ -2159,6 +2165,13 @@ mod tests {
                 .expect("synth Disconnect on link-down")
                 .message,
             Message::Disconnect
+        ));
+        assert!(matches!(
+            outgoing_rx
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+                .message,
+            Message::ShellClose
         ));
         handler.join().unwrap();
     }
