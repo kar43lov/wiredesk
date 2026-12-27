@@ -70,7 +70,7 @@ fn main() {
         }
     };
 
-    // Single-instance lock — second launch shows a message box and exits.
+    // Single-instance lock — a second launch asks the host to show Settings.
     // On non-Windows targets this is a no-op (always Acquired).
     //
     // 5 attempts × 100ms (~500ms total budget) — covers the Save & Restart
@@ -280,7 +280,7 @@ fn run_windows(
     log::debug!("run_windows: building cross-thread Notice");
     let mut notice = nwg::Notice::default();
     if let Err(e) = nwg::Notice::builder()
-        .parent(&tray.borrow().window)
+        .parent(&tray.window)
         .build(&mut notice)
     {
         fatal("Notice::build", e);
@@ -329,7 +329,7 @@ fn run_windows(
 
     // Wire events. nwg's full_bind_event_handler pushes events to a closure
     // that gets RawEvent + control handle; we dispatch manually.
-    let tray_handle = tray.borrow().window.handle;
+    let tray_handle = tray.window.handle;
     let settings_handle = settings.borrow().window.handle;
 
     let tray_clone = tray.clone();
@@ -349,15 +349,18 @@ fn run_windows(
     const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(500);
     let last_left_up_for_handler: Cell<Option<Instant>> = Cell::new(None);
 
-    // CRITICAL: don't hold a `tray_clone.borrow()` across the whole match —
-    // `OnNotice` arm needs `borrow_mut()` to update the icon, and a second
-    // borrow on a RefCell already-borrowed → panic → process abort. Take
-    // the borrow lazily inside each arm.
+    // The popup runs a nested message loop. Share the tray immutably so
+    // status and timer events can both run while the menu is open.
     let event_handler =
         nwg::full_bind_event_handler(&tray_handle, move |evt, _evt_data, handle| {
             use nwg::Event as E;
             use nwg::MousePressEvent as MP;
             match evt {
+                E::OnTimerTick => match tray_clone.on_timer(handle, &last_clone) {
+                    Ok(true) => log::info!("restored host tray icon"),
+                    Ok(false) => {}
+                    Err(e) => log::debug!("tray icon recovery failed: {e}"),
+                },
                 E::OnNotice => {
                     // Status bridge fired. The Notice multiplexes three signals:
                     //   1) cross-process "show settings" (set by the wait
@@ -379,9 +382,7 @@ fn run_windows(
                         None
                     };
                     if let Some(msg) = notification {
-                        if let Err(e) = tray_clone
-                            .borrow_mut()
-                            .update_status(&SessionStatus::Notification(msg))
+                        if let Err(e) = tray_clone.update_status(&SessionStatus::Notification(msg))
                         {
                             log::warn!("tray balloon failed: {e}");
                         }
@@ -391,27 +392,22 @@ fn run_windows(
                         .ok()
                         .map(|g| g.persistent.to_session_status());
                     if let Some(s) = persistent {
-                        if let Err(e) = tray_clone.borrow_mut().update_status(&s) {
+                        if let Err(e) = tray_clone.update_status(&s) {
                             log::warn!("tray icon update failed: {e}");
                         }
                         settings_clone.borrow_mut().set_status(&s);
                     }
                 }
                 E::OnContextMenu => {
-                    let t = tray_clone.borrow();
-                    if handle == t.tray.handle {
-                        t.show_popup();
+                    if handle == tray_clone.tray.handle {
+                        tray_clone.show_popup();
                     }
                 }
                 E::OnMousePress(MP::MousePressLeftUp) => {
                     // Synthetic double-click detection. Only react when the
                     // event came from the tray icon — `MousePressLeftUp` also
                     // fires for left-clicks on the popup menu host window.
-                    let is_tray = {
-                        let t = tray_clone.borrow();
-                        handle == t.tray.handle
-                    };
-                    if !is_tray {
+                    if handle != tray_clone.tray.handle {
                         return;
                     }
                     let now = Instant::now();
@@ -426,14 +422,11 @@ fn run_windows(
                     }
                 }
                 E::OnMenuItemSelected => {
-                    let t = tray_clone.borrow();
-                    if handle == t.menu_show_settings.handle {
-                        drop(t);
+                    if handle == tray_clone.menu_show_settings.handle {
                         settings_clone.borrow().show();
-                    } else if handle == t.menu_open_logs.handle {
-                        t.open_logs();
-                    } else if handle == t.menu_restart.handle {
-                        drop(t);
+                    } else if handle == tray_clone.menu_open_logs.handle {
+                        tray_clone.open_logs();
+                    } else if handle == tray_clone.menu_restart.handle {
                         // Spawn a fresh host process, then ask the current
                         // event loop to exit. Same pattern as Save & Restart
                         // in the Settings window — single-instance retry-loop
@@ -453,7 +446,7 @@ fn run_windows(
                                 log::warn!("restart from tray: current_exe failed: {e}");
                             }
                         }
-                    } else if handle == t.menu_quit.handle {
+                    } else if handle == tray_clone.menu_quit.handle {
                         nwg::stop_thread_dispatch();
                     }
                 }
