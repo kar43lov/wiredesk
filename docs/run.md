@@ -31,7 +31,7 @@
 
 ### Host (Windows) — tray agent
 
-Release-сборка работает фоновым tray-приложением. `windows_subsystem = "windows"` атрибут (только в release) скрывает консоль. Debug-build держит консоль для разработки.
+В Windows хост работает в фоне без консольного окна. Ищите значок **WireDesk Host** рядом с часами или под стрелкой **^**. Хост проверяет наличие значка каждые пять секунд. Если панель задач появилась позже хоста или Проводник перезапустился, хост вернёт значок сам. Переподключаться не нужно.
 
 ```powershell
 .\target\release\wiredesk-host.exe
@@ -47,10 +47,10 @@ Release-сборка работает фоновым tray-приложением
 
 Если проверка задачи не удалась, флажок недоступен. Хост сохраняет остальные настройки и не создаёт вторую запись автозапуска. Подробнее о системной задаче и запасном варианте см. в [настройке Windows](setup.md).
 
-- **Tray-меню** (правый клик): Show Settings / Open Logs / Quit
+- Щёлкните правой кнопкой мыши по значку. В меню доступны **Show Settings…**, **Open Logs**, **Restart** и **Quit**.
 - **Typography:** глобальный default font — Segoe UI 16px (`nwg::Font::set_global_default` сразу после `nwg::init()`, до построения окон). На Win11 со 100% scaling это нативный диалог-вид; контролы наследуют без явного присваивания.
 - **Settings window** (через tray): port — выпадающий список обнаруженных портов с подписью чипа («COM7 — FT232H», «COM5 — CH340», «COM9 — USB serial 1234:ABCD», «COM1 — serial») + free-text manual override («or type:»), обновляется при каждом открытии окна и по `Detect`. Кнопка `Detect` (`ui::format::classify_ports` / `target_indices`) перечисляет все serial-порты, заполняет дропдаун и авто-выбирает WireDesk-адаптер — CH340 VID 0x1A86 **или** FTDI VID 0x0403 (FT232H/R/2232/4232); при двух адаптерах берёт первый и просит выбрать. Выбор в дропдауне копирует bare-COM в manual-поле (canonical value, читается при Save). Дальше: baud, width/height, чекбокс «Run on startup (as admin)» (см. раздел о системном автозапуске), кнопка Copy Mac launch command. Кнопки в нижнем button-bar: `Re&start` (сохраняет TOML и спавнит новый процесс через `Command::spawn` + `stop_thread_dispatch`; новый процесс получает mutex через 5×100ms retry-loop) / `&Save` (primary — пишет TOML без рестарта). Save+Restart pattern: большинство изменений требуют перезапуск для apply. **Исключение — чекбокс «Receive files»: применяется live по Save** (без Restart) через shared `Arc<AtomicBool>` (`main` → session_thread + Save-handler); порт/baud/размер/transport по-прежнему требуют Restart. Окно **resizable** (флаг `MAIN_WINDOW`, а не `WINDOW` — есть `WS_THICKFRAME` + minimize/maximize; nwg `GridLayout` reflow'ится по `WM_SIZE`, `center(true)` открывает окно по центру активного монитора). Раньше был `WINDOW` (fixed-border) — на мониторе с другим DPI/масштабом правая колонка раскладки обрезалась без возможности расширить окно.
-- **Single-instance lock**: named mutex `WireDeskHostSingleton`. Второй запуск показывает «Already running — check tray icon» и выходит.
+- Повторный запуск с теми же правами запрашивает окно настроек работающего хоста. Именованный мьютекс `WireDeskHostSingleton` блокирует второй экземпляр.
 - **Logs**: `%APPDATA%\WireDesk\host.log.YYYY-MM-DD` через `tracing-appender::rolling::daily`. `tracing-log::LogTracer` мостит legacy `log::*` в tracing, panics через `install_panic_hook()`.
 
 ### Client (macOS) — `.app` bundle
@@ -95,7 +95,7 @@ Logs tee to `/tmp/wiredesk-mac.log` for retrospective analysis.
 ### Прямой запуск бинарей (dev)
 
 ```bash
-# Host без tray (debug):
+# Хост в режиме отладки (в Windows со значком в области уведомлений)
 cargo run -p wiredesk-host
 
 # Client GUI:
