@@ -314,7 +314,7 @@ mod windows_impl {
     use std::sync::atomic::Ordering;
     use std::sync::mpsc;
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{
@@ -322,15 +322,14 @@ mod windows_impl {
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Shell::{
-        Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-        NOTIFYICONDATAW,
+        Shell_NotifyIconGetRect, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD,
+        NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER, NOTIFY_ICON_MESSAGE,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateIconFromResourceEx, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
         DispatchMessageW, GetSystemMetrics, PeekMessageW, PostQuitMessage, RegisterClassW,
-        RegisterWindowMessageW, TranslateMessage, HICON, HWND_MESSAGE, LR_DEFAULTCOLOR, MSG,
-        PM_REMOVE, SM_CXSMICON, SM_CYSMICON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_DESTROY,
-        WM_QUIT, WNDCLASSW,
+        TranslateMessage, HICON, HWND_MESSAGE, LR_DEFAULTCOLOR, MSG, PM_REMOVE, SM_CXSMICON,
+        SM_CYSMICON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_DESTROY, WM_QUIT, WNDCLASSW,
     };
 
     use super::{format_status_bar_title, StatusBarCounters, MENU_BAR_ICON_TOOLTIP};
@@ -343,25 +342,9 @@ mod windows_impl {
     /// between `NIM_ADD` and `NIM_DELETE`.
     const TRAY_UID: u32 = 1;
 
-    /// Name of the shell's "the notification area is back" broadcast,
-    /// NUL-terminated for `RegisterWindowMessageW`.
-    const TASKBAR_CREATED: &[u16] = &[
-        b'T' as u16,
-        b'a' as u16,
-        b's' as u16,
-        b'k' as u16,
-        b'b' as u16,
-        b'a' as u16,
-        b'r' as u16,
-        b'C' as u16,
-        b'r' as u16,
-        b'e' as u16,
-        b'a' as u16,
-        b't' as u16,
-        b'e' as u16,
-        b'd' as u16,
-        0,
-    ];
+    // HWND_MESSAGE doesn't receive the TaskbarCreated broadcast. Reuse
+    // the progress poll to check the actual registration even when idle.
+    const ICON_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
     /// Callback message the shell sends us for clicks. Unused today (the
     /// macOS item has no click handler either) but required by `NIF_MESSAGE`,
@@ -383,11 +366,8 @@ mod windows_impl {
         }
     }
 
-    /// Create the tray icon and start polling the transfer counters.
-    ///
-    /// Returns `None` if the window class, window, or icon could not be
-    /// created — the app is perfectly usable without a tray icon, so every
-    /// failure here is logged and swallowed.
+    /// Start the tray thread. A working window can retry icon registration
+    /// independently if Explorer isn't ready when the client starts.
     pub fn init(counters: StatusBarCounters) -> Option<StatusBarHandle> {
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
         let (ready_tx, ready_rx) = mpsc::channel::<bool>();
@@ -399,13 +379,17 @@ mod windows_impl {
                     let _ = ready_tx.send(false);
                     return;
                 };
-                let _ = ready_tx.send(true);
-                state.run(counters, stop_rx);
+                if ready_tx.send(true).is_ok() {
+                    let tip = state.publish(NIM_ADD, MENU_BAR_ICON_TOOLTIP.to_owned());
+                    if tip.is_none() {
+                        log::warn!("status bar: initial tray registration failed, will retry");
+                    }
+                    state.run(counters, stop_rx, tip);
+                }
             })
             .ok()?;
 
-        // Block until the icon exists (or failed), so `init` reports the
-        // truth to its caller rather than an optimistic handle.
+        // Wait for the window only. Shell calls run after the readiness signal.
         match ready_rx.recv_timeout(Duration::from_secs(2)) {
             Ok(true) => Some(StatusBarHandle {
                 stop_tx,
@@ -424,10 +408,6 @@ mod windows_impl {
     struct TrayState {
         hwnd: HWND,
         icon: HICON,
-        /// The shell broadcasts this message to every top-level window after
-        /// Explorer restarts, which is the only notice we get that the
-        /// notification area was rebuilt and our icon is gone.
-        taskbar_created: u32,
     }
 
     impl TrayState {
@@ -473,51 +453,39 @@ mod windows_impl {
             }
             .ok()?;
 
-            // A failed decode is not fatal: the shell draws its own
-            // placeholder for an icon-less entry, whereas NIF_ICON with a
-            // null handle asks it to draw nothing at all.
-            let icon = load_tray_icon();
-            let mut data = notify_data(hwnd, icon.unwrap_or_default(), MENU_BAR_ICON_TOOLTIP);
-            data.uFlags = NIF_MESSAGE | NIF_TIP;
-            if icon.is_some() {
-                data.uFlags |= NIF_ICON;
-            }
-            if !unsafe { Shell_NotifyIconW(NIM_ADD, &data) }.as_bool() {
-                log::warn!("status bar: Shell_NotifyIconW(NIM_ADD) failed");
-                unsafe {
-                    let _ = DestroyWindow(hwnd);
-                    if let Some(icon) = icon {
-                        let _ = DestroyIcon(icon);
-                    }
-                }
-                return None;
-            }
-            // Registering the message can only fail if the atom table is
-            // exhausted; 0 then means "never matches", which degrades to the
-            // old behaviour of not recovering from an Explorer restart.
-            let taskbar_created =
-                unsafe { RegisterWindowMessageW(PCWSTR(TASKBAR_CREATED.as_ptr())) };
-
             Some(Self {
                 hwnd,
-                icon: icon.unwrap_or_default(),
-                taskbar_created,
+                icon: load_tray_icon().unwrap_or_default(),
             })
         }
 
-        /// Poll the counters and keep the tooltip in step, pumping messages
-        /// in between so the shell's callbacks are serviced.
-        fn run(self, counters: StatusBarCounters, stop_rx: mpsc::Receiver<()>) {
-            // Seeded with what `create` already put on the icon, so the first
-            // poll does not re-send an identical tooltip — and so an
-            // Explorer-restart re-add carries the current text.
-            let mut last_tip = MENU_BAR_ICON_TOOLTIP.to_string();
+        fn publish(&self, action: NOTIFY_ICON_MESSAGE, tip: String) -> Option<String> {
+            let mut data = notify_data(self.hwnd, self.icon, &tip);
+            data.uFlags = NIF_TIP;
+            if action == NIM_ADD {
+                data.uFlags |= NIF_MESSAGE;
+                // Let the shell choose a placeholder if decoding failed.
+                if !self.icon.is_invalid() {
+                    data.uFlags |= NIF_ICON;
+                }
+            }
+            unsafe { Shell_NotifyIconW(action, &data) }
+                .as_bool()
+                .then_some(tip)
+        }
+
+        fn run(
+            self,
+            counters: StatusBarCounters,
+            stop_rx: mpsc::Receiver<()>,
+            mut last_tip: Option<String>,
+        ) {
+            let mut last_check = Instant::now();
             loop {
                 // Non-blocking pump: this thread has to stay responsive to
                 // both the message queue and the stop channel, and blocking
                 // in GetMessageW would starve the latter.
                 let mut msg = MSG::default();
-                let mut quit = false;
                 while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
                     // Any local process can post WM_DESTROY to a
                     // message-only window; wnd_proc answers with
@@ -525,42 +493,27 @@ mod windows_impl {
                     // stops and cleans up instead of polling a dead HWND
                     // for the rest of the session.
                     if msg.message == WM_QUIT {
-                        quit = true;
-                        break;
-                    }
-                    // Explorer restarted and took every tray icon with it.
-                    // Re-adding is the documented way back; nothing else
-                    // brings the icon home.
-                    if self.taskbar_created != 0 && msg.message == self.taskbar_created {
-                        log::info!("status bar: Explorer restarted — re-adding tray icon");
-                        let mut data = notify_data(self.hwnd, self.icon, &last_tip);
-                        data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-                        if !unsafe { Shell_NotifyIconW(NIM_ADD, &data) }.as_bool() {
-                            log::warn!("status bar: re-adding the tray icon failed");
-                        }
+                        return;
                     }
                     unsafe {
                         let _ = TranslateMessage(&msg);
                         DispatchMessageW(&msg);
                     }
                 }
-
                 let out_p = counters.outgoing_progress.load(Ordering::Relaxed);
                 let out_t = counters.outgoing_total.load(Ordering::Relaxed);
                 let in_p = counters.incoming_progress.load(Ordering::Relaxed);
                 let in_t = counters.incoming_total.load(Ordering::Relaxed);
                 let tip = super::tray_tooltip(format_status_bar_title(out_p, out_t, in_p, in_t));
-                if tip != last_tip {
-                    let mut data = notify_data(self.hwnd, self.icon, &tip);
-                    data.uFlags = NIF_TIP;
-                    if !unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool() {
-                        log::debug!("status bar: NIM_MODIFY failed (icon removed?)");
+                let present = (last_check.elapsed() >= ICON_CHECK_INTERVAL).then(|| {
+                    last_check = Instant::now();
+                    registered(self.hwnd)
+                });
+                if let Some(action) = icon_update(last_tip.as_deref(), &tip, present) {
+                    last_tip = self.publish(action, tip);
+                    if action == NIM_ADD && last_tip.is_some() {
+                        log::info!("status bar: restored tray icon");
                     }
-                    last_tip = tip;
-                }
-
-                if quit {
-                    break;
                 }
 
                 match stop_rx.recv_timeout(Duration::from_millis(250)) {
@@ -568,7 +521,38 @@ mod windows_impl {
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
             }
+        }
+    }
 
+    fn registered(hwnd: HWND) -> bool {
+        let id = NOTIFYICONIDENTIFIER {
+            cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32,
+            hWnd: hwnd,
+            uID: TRAY_UID,
+            ..Default::default()
+        };
+        // A hidden icon still belongs to the notification area.
+        unsafe { Shell_NotifyIconGetRect(&id) }.is_ok()
+    }
+
+    // None in last_tip means the previous shell call failed. Skip ordinary
+    // polls until the next check, then send the latest progress even if
+    // Explorer kept the icon but missed its last tooltip update.
+    fn icon_update(
+        last_tip: Option<&str>,
+        tip: &str,
+        present: Option<bool>,
+    ) -> Option<NOTIFY_ICON_MESSAGE> {
+        match present {
+            Some(false) => Some(NIM_ADD),
+            None if last_tip.is_none() => None,
+            _ if last_tip != Some(tip) => Some(NIM_MODIFY),
+            _ => None,
+        }
+    }
+
+    impl Drop for TrayState {
+        fn drop(&mut self) {
             let data = notify_data(self.hwnd, self.icon, "");
             unsafe {
                 let _ = Shell_NotifyIconW(NIM_DELETE, &data);
@@ -640,6 +624,71 @@ mod windows_impl {
             // item has no click handler either (see the module TODO).
             _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
         }
+    }
+
+    #[test]
+    fn failed_tray_updates_wait_for_a_check_then_use_the_current_tip() {
+        let idle = MENU_BAR_ICON_TOOLTIP;
+        let progress = "WireDesk 42%";
+        assert_eq!(icon_update(Some(idle), idle, None), None);
+        assert_eq!(icon_update(Some(idle), idle, Some(true)), None);
+        assert_eq!(icon_update(Some(idle), progress, None), Some(NIM_MODIFY));
+        assert_eq!(icon_update(Some(idle), idle, Some(false)), Some(NIM_ADD));
+        assert_eq!(icon_update(None, progress, None), None);
+        assert_eq!(icon_update(None, idle, Some(false)), Some(NIM_ADD));
+        assert_eq!(icon_update(None, progress, Some(false)), Some(NIM_ADD));
+        assert_eq!(icon_update(None, progress, Some(true)), Some(NIM_MODIFY));
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop with Explorer"]
+    fn restores_lost_progress_icon() {
+        let tray = TrayState::create().unwrap();
+        let owner = tray.hwnd;
+        let tip = tray.publish(NIM_ADD, MENU_BAR_ICON_TOOLTIP.to_owned());
+        assert!(tip.is_some() && registered(owner));
+        let data = notify_data(owner, tray.icon, "");
+        // Only delete this test window's icon. No progress change or
+        // TaskbarCreated notification will trigger the recovery.
+        assert!(unsafe { Shell_NotifyIconW(NIM_DELETE, &data) }.as_bool());
+        check_idle_recovery(tray, tip);
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop with Explorer"]
+    fn retries_missing_first_registration() {
+        // Start the poll loop with the result of a failed initial NIM_ADD.
+        check_idle_recovery(TrayState::create().unwrap(), None);
+    }
+
+    #[cfg(test)]
+    fn check_idle_recovery(tray: TrayState, tip: Option<String>) {
+        let owner = tray.hwnd;
+        assert!(!registered(owner));
+        let counters = StatusBarCounters {
+            outgoing_progress: Default::default(),
+            outgoing_total: Default::default(),
+            incoming_progress: Default::default(),
+            incoming_total: Default::default(),
+        };
+        let (stop, rx) = mpsc::channel();
+        // The observer only queries the shell by ID. The owner thread
+        // continues to pump messages and perform all icon changes.
+        let id = owner.0 as usize;
+        let observer = thread::spawn(move || {
+            let deadline = Instant::now() + ICON_CHECK_INTERVAL + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                if registered(HWND(id as *mut _)) {
+                    stop.send(()).unwrap();
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            false
+        });
+        tray.run(counters, rx, tip);
+        assert!(observer.join().unwrap());
+        assert!(!registered(owner));
     }
 }
 
