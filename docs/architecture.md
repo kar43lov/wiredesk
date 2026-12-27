@@ -51,16 +51,16 @@ ui/
   icons.rs             — shared embedded PNG bytes (ICON_GREEN/YELLOW/GRAY_BYTES)
                           + app-icon.ico bytes — used by tray + settings status
   settings_window.rs   — #[cfg(windows)] nwg builder UI grouped into Frame
-                          blocks (Connection / Display / System), bottom
-                          button-bar (Save & Restart + Save primary), Detect
+                          blocks (Connection / Display / Clipboard / System), bottom
+                          button-bar (Restart + Save), Detect
                           button, status ImageFrame, runtime icon load via
                           nwg::Icon::builder().source_bin (no PE-resource
                           path due to mingw fallback)
-  tray.rs              — #[cfg(windows)] TrayUi using icons.rs constants, popup menu
-  autostart.rs         — HKCU\...\Run via windows::Win32::System::Registry
-                          (own implementation, no auto-launch crate)
+  tray.rs              — TrayUi, popup menu, восстановление значка после потери регистрации
+  autostart.rs         — задача планировщика WireDesk Host при входе в систему,
+                          запасной запуск без повышения прав через HKCU\…\Run
   single_instance.rs   — CreateMutexW("WireDeskHostSingleton") + drop=close,
-                          try_acquire_with_retry (5×100ms) для Save & Restart race
+                          try_acquire_with_retry при перезапуске из настроек
   status_bridge.rs     — session_thread → nwg::Notice via Arc<Mutex<SessionStatus>>
 ```
 
@@ -69,10 +69,9 @@ ui/
 Дополнительно к `keyboard_tap.rs` / `keymap.rs` / `clipboard.rs`:
 
 ```
-monitor.rs             — NSScreen FFI wrapper (objc2-app-kit) под cfg(macos),
-                          MonitorInfo { index, name, frame, size },
-                          list_monitors(), resolve_target_monitor(preferred, &monitors)
-                          (pure helper для fullscreen orchestration)
+monitor.rs             — выбор дисплея для полноэкранного режима на Mac и Windows
+status_bar.rs          — строка меню macOS или область уведомлений Windows
+                          с восстановлением потерянного значка
 link.rs                — LinkSupervisor: владеет парой reader/writer, respawn +
                           reopen транспорта с backoff на disconnect/storm.
                           LinkContext (shared-Arc'и, переживающие реконнект),
@@ -113,9 +112,9 @@ Client (macOS)                          Host (Windows)
 
 Packet: `[magic "WD"][type][flags][seq:u16][len:u16][payload][crc16]`, COBS-framed over serial.
 
-27 message types: HELLO/HELLO_ACK (handshake with screen resolution **и поколением протокола хоста** — см. ниже), 5 input types (mouse move/button/scroll, key down/up), 3 clipboard types (offer/chunk/ack) + ClipDecline (0x23), heartbeat/error/disconnect, 8 shell types (open/input/output/close/closed/exit + ShellOpenPty + PtyResize) 5 pty-slot types (PtyOpen/PtyInput/PtyOutput/PtyClose/PtyExit, 0x48–0x4C) и RxProgress (0x4D, клиент → хост, с поколения 3).
+Клиент отправляет `Hello.version = 1`. Хост сообщает в `HelloAck.version`, какие возможности доступны. Поколение 2 добавило отдельный слот PTY, 3 — `RxProgress`, 4 — `Browser` (`0x50`), 5 — запрос рабочего стола через тот же канал. См. [MessageType и проверки совместимости](../crates/wiredesk-protocol/src/message.rs).
 
-Ввод — fire-and-forget. Clipboard — fire-and-forget chunks (256 байт), reassembly по `index`. ACK-сообщения определены в протоколе, но в текущей реализации не используются (CRC на пакетном уровне даёт достаточную защиту для MVP). Heartbeat: каждые 2 сек, timeout 6 сек idle / 30 сек busy (3 пропущенных).
+Ввод передаётся без подтверждения. За `ClipOffer` следуют пакеты `ClipChunk` с индексом и данными до 4094 байт. Получатель может отказаться через `ClipDecline`. CRC-16 позволяет обнаружить повреждение пакета, но не восстанавливает его. При простое клиент посылает `Heartbeat` каждые 2 секунды. Хост ждёт 6 секунд, при передаче буфера или открытой оболочке — 30 секунд.
 
 **MAX_PAYLOAD = 4096** (bumped 512→4096 в `feat/wd-exec-fixes` для типичных ES `_search` через `wd --exec`). Matched bump SerialTransport frame limit `MAX_FRAME_SIZE = 8192` в `crates/wiredesk-transport/src/serial.rs` — иначе 4 KB packet silently дискар'дился receiver'ом.
 
@@ -272,10 +271,10 @@ crates/wiredesk-transport/src/bluetooth/
 
 Опциональный канал терминала на том же serial. **Per-session pipe-vs-PTY выбор** через opcode-discriminator (бинарный protocol, не serde — расширение payload'а 0x40 байтом флага молча корраптило бы парсеров старых hosts'ов, поэтому новый opcode чище):
 
-- `ShellOpen = 0x40 { shell }` (pipe-mode) — Host спавнит подпроцесс с `Stdio::piped()`. На Win добавлен `CREATE_NO_WINDOW` чтобы child не показывал console window. Используется `wd --exec` (sentinel detection требует чистого stdout) и GUI shell-panel (egui без ANSI parser'а). Все платформы.
-- `ShellOpenPty = 0x45 { shell, cols, rows }` (PTY-mode) — Host'овский `ShellProcess::spawn(_, Some((cols, rows)))` через `portable-pty` (ConPTY на Win11 1809+; gated `cfg(target_os = "windows")` потому что forkpty конфликтует с parallel cargo test runner на macOS dev). Используется interactive `wd`. Vim/htop/ssh без `-tt`/PSReadLine стрелки + Tab autocomplete работают как в нативном ssh. Нативный CRLF-emit (no LF→CRLF translation на client'е).
+- `ShellOpen = 0x40 { shell }` открывает процесс с `Stdio::piped()` для `wd --exec`. В Windows флаг `CREATE_NO_WINDOW` скрывает консольное окно.
+- Для интерактивного `wd` хост использует ConPTY через `portable-pty`. При прямом подключении запрос приходит как `ShellOpenPty = 0x45 { shell, cols, rows }`. Через приложение на Mac с хостом поколения 2 и выше используется `PtyOpen`.
 - `PtyResize = 0x46 { cols, rows }` — runtime resize. wiredesk-term'овский `resize_poll_thread` каждые 500 ms через `crossterm::terminal::size()` (cadence — fast enough для vim mid-resize, slow enough не саратурировать 11 KB/s wire). Pure helper `compute_resize_packet(prev, cur)` — emit only on diff (или first tick).
-- `ShellInput { data }`, `ShellOutput { data }`, `ShellClose`, `ShellExit { code }` — общие для обоих режимов.
+- После `ShellOpen` или `ShellOpenPty` стороны используют `ShellInput`, `ShellOutput`, `ShellClose` и `ShellExit`. После `PtyOpen` обмен идёт через `PtyInput`, `PtyOutput`, `PtyClose` и `PtyExit`.
 - Re-Hello host kill'ает **оба** leftover shell-слота (ShellOpenPty не bounce'ает на "shell already open"). Term шлёт `Disconnect` после `ShellClose` чтобы host не ждал heartbeat timeout.
 
 ### Два слота на хосте (2026-09-12)
@@ -298,9 +297,7 @@ crates/wiredesk-transport/src/bluetooth/
 
 `ShellProcess` в host'е — `enum Backend { Pipe { child: Child }, #[cfg(target_os = "windows")] Pty { child: Box<dyn portable_pty::Child + Send + Sync>, master: Box<dyn MasterPty + Send> } }`. На Mac dev все pty-связанные tests pаботают cfg(not(windows)) и проверяют возврат `Err("PTY-mode shell is only supported on Windows host")`. AC1-AC4 (vim, ssh без -tt, PSReadLine, git editor) проверяются live на Win11 — Mac unit tests pipe-mode regression тогда есть.
 
-**Два frontend'а к этому каналу:**
-
-- **GUI shell-panel** в `wiredesk-client` (Settings collapsing → Terminal). Командная строка с `id_salt("shell_input")`. После Enter автоматический `request_focus()` чтобы поле не теряло фокус (без этого — `lost_focus()`-pattern, и пользователь должен кликать перед каждой следующей командой). При первом open `shell_just_opened` flag запрашивает focus на следующем frame'е.
+**Терминал на Mac** открывается отдельной программой. Графический клиент предоставляет IPC-соединение и не содержит панели терминала.
 
 - **`wiredesk-term`** CLI (отдельный бинарь). Raw-mode bridge для Ghostty/iTerm. Serial-port расщеплён через `Transport::try_clone()` на independent reader/writer handles — reader thread больше не держит mutex на blocking recv'е, stdin keystrokes доходят без latency. **Четыре потока** в interactive mode: reader (owns reader handle), main (stdin → writer.lock), heartbeat (`Heartbeat` каждые 2s), **`resize_poll_thread`** (каждые 500ms `crossterm::terminal::size()` → `PtyResize` on diff). Все держат общий `stop: AtomicBool`.
   - **Pass-through raw на client'е** (PTY-mode на host'овой стороне): host'овский ConPTY echoes/edits/colors сам через PSReadLine, поэтому client — dumb pipe. Stdin chunks forward'ятся byte-for-byte как `ShellInput`. Единственный intercept — `ESCAPE_BYTE = 0x1D` (Ctrl+]) для local quit. Никакого local echo, line buffering, BS-erase, CRLF-translate'а — host TTY делает всё сам.
@@ -342,17 +339,19 @@ crates/wiredesk-transport/src/bluetooth/
 
 ## Architecture
 
-Rust workspace с 7 crate:
+Состав рабочей области описан в [Cargo.toml](../Cargo.toml).
 
 ```
 crates/
   wiredesk-core       — WireDeskError, типы (Resolution, MouseButton, Modifiers)
-  wiredesk-protocol   — бинарный протокол: Packet, Message (21 тип), COBS framing, CRC-16
+  wiredesk-protocol   — бинарный протокол, Packet, Message, COBS, CRC-16
   wiredesk-transport  — trait Transport, SerialTransport, MockTransport, detect (VID-классификация serial-портов: CH34x/FTDI, shared между host Detect-кнопкой и `wd` auto-detect)
   wiredesk-exec-core  — shared sentinel-runner для `wd --exec` (streaming через FnMut(&[u8]) callback) + `ExecTransport` trait; общий между term и client
+  wiredesk-browser    — потоки браузера и запросы рабочего стола
 apps/
+  wiredesk-browser    — отдельная утилита wd-browser (пакет wiredesk-browser-cli)
   wiredesk-host       — Windows tray agent: Session + InputInjector + ShellProcess + ClipboardSync + nwg UI (settings + tray + autostart)
-  wiredesk-client     — macOS egui app: capture-окно + InputMapper + clipboard poll thread + settings panel; IPC-acceptor для параллельного `wd --exec` (exec-хэндлер) и interactive `wd` (streaming-релей) через GUI; `shell_channel.rs` owner-lock, `SharedHostInfo`-кэш для synth HelloAck
+  wiredesk-client     — интерфейс macOS и Windows, захват ввода и буфер обмена. На Mac также IPC для wd, просмотр браузера и рабочего стола.
   wiredesk-term       — macOS CLI: raw-mode terminal bridge для Ghostty/iTerm (shell) + `wd --exec` non-interactive mode
 ```
 
@@ -360,7 +359,7 @@ apps/
 
 - **Threading клиента:** writer / reader / clipboard poll / keyboard tap (CFRunLoop) — serial-порт расщеплён через `Transport::try_clone()`. Латенси UI→провод ~µs.
 - **Протокол:** binary, COBS-framed, CRC-16 packet-level. Header `[magic][type][flags][seq:u16][len:u16]`. **MAX_PAYLOAD = 4096** + matched `MAX_FRAME_SIZE = 8192` в SerialTransport.
-- **Heartbeat:** 2 сек, idle timeout 6с / busy 30с. Adaptive когда `clipboard.transfer_in_flight()` **или** `self.shell.is_some()` (PR #20). Без расширения на shell-busy heavy-output cmd'ы (`Get-EventLog`, ES `_search`) saturate'или wire → Mac heartbeat-sender falls behind → host disconnect через 6s.
+- **Heartbeat.** Хост увеличивает время ожидания с 6 до 30 секунд, пока идёт передача через буфер обмена или открыт хотя бы один слот оболочки.
 - **Очередь команд IPC** в `apps/wiredesk-client/src/ipc.rs` не пропускает вывод предыдущей команды в следующий ответ. Время очистки после команды определяет `post_run_idle`.
-- **Shell-over-serial:** per-session opcode-discriminator (`ShellOpen=0x40` pipe vs `ShellOpenPty=0x45` PTY + `PtyResize=0x46`). Pipe-mode для `wd --exec`; PTY-mode для interactive `wd` (Win11 only через `portable-pty`). Interactive `wd` теперь ходит либо direct-serial, либо через GUI IPC-релей (см. выше) — в обоих случаях тот же `ShellOpenPty`-путь.
+- **Оболочки.** Для `wd --exec` используется `ShellOpen`, для интерактивного `wd` — `PtyOpen` через графический клиент с поддержкой двух слотов. При прямом подключении и для старых хостов остаётся `ShellOpenPty`.
 - **Буфер обмена.** В `LastSeen` история четырёх текстов защищает от повторной отправки после автоматической вставки. Обычная копия сравнивается с последним текстом.

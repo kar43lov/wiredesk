@@ -1,6 +1,6 @@
-# `wd --exec` — usage guide for AI agents
+# Команды Windows с Mac через `wd --exec`
 
-Drop-in replacement for `Bash(...)` when the target machine is the Win11 host on the other end of WireDesk's serial link. Behaves like a normal shell call: clean stdout, propagated exit code, pipe-friendly.
+[Соберите терминал](setup.md#терминал-на-mac) и [настройте команду `wd`](../README.md#client-macos--terminal-wd). Для первой проверки выполните `wd --exec 'Write-Output "WireDesk OK"'`. Результат появится в терминале на Mac.
 
 ## TL;DR
 
@@ -11,14 +11,14 @@ wd --exec --timeout <secs> "<command>"            # default 90s, exit 124 on tim
 wd --exec --compress "<command>"                  # gzip+base64 stdout (5-10x for text)
 ```
 
-На Mac `wd` — это псевдоним `target/release/wiredesk-term`.
+В скриптах вместо псевдонима `wd` используйте полный путь к `wiredesk-term`.
 
 **Если видите `damaged frame` или `IPC reply incomplete`, не используйте полученные данные как полный ответ.** Клиент вернул 125. Команда могла выполниться. Перед повтором проверьте результат на хосте, особенно если команда меняет файлы или данные. Сам `wd` её не повторяет.
 
 ## Что нужно знать ДО запуска
 
 1. **На Mac можно оставить WireDesk открытым.** `wd` использует сокет `~/Library/Application Support/WireDesk/wd-exec.sock` и общее соединение приложения с хостом. Если подключиться к приложению не удалось, `wd` открывает порт напрямую. Как только `wd --exec` начинает отправлять запрос приложению, переход на прямое соединение исключён. Для этой защиты обновите и `WireDesk.app`, и `wiredesk-term`. Современный хост поддерживает одну интерактивную консоль и одновременно одну команду `--exec`. На старом хосте с одним слотом открытая консоль блокирует `--exec` (`shell busy`, код 125).
-2. **Macros в alias не работают с env-prefix.** Для трейса:
+2. **Для диагностики** включите подробный журнал на время одной команды.
    ```bash
    export RUST_LOG=debug
    wd --exec "..." 2>&1 | tee /tmp/wd-trace.log
@@ -52,7 +52,7 @@ wd --exec --ssh prod-box "tail -100 /var/log/syslog"
 wd --exec --ssh prod-box "git -C /opt/app log --oneline -10"
 ```
 
-`<alias>` — это alias из `~/.ssh/config` **на host'е** (не на Mac'е). Управление SSH — через стандартный OpenSSH ControlMaster, не наш код.
+`<alias>` — имя из `~/.ssh/config` на хосте Windows. Именно хост устанавливает соединение с удалённой машиной.
 
 ### Pipe-friendly
 ```bash
@@ -62,7 +62,7 @@ wd --exec --ssh prod-box "ps aux" | head -20
 
 ### Long-running с custom timeout
 ```bash
-wd --exec --timeout 300 --ssh prod-box "apt-get update && apt-get -y dist-upgrade"
+wd --exec --timeout 300 --ssh dev "du -sh /usr/share"
 ```
 
 ### Compression для больших текстовых выводов

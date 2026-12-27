@@ -6,13 +6,10 @@ reference and as a fallback where Classic RFCOMM is unavailable.
 
 ## Bluetooth Classic (RFCOMM / SPP) — recommended
 
-> **Status 2026-09-11:** implemented on both sides, static checks green on
-> macOS and Windows (cross-compiled). **Live-verified only with probes** —
-> a Swift IOBluetooth client on the Mac against a Winsock `AF_BTH`
-> listener on the Win11 host, i.e. the exact API calls the transport
-> makes, but not yet the built `wiredesk-host.exe` / `WireDesk.app`
-> pair. First live run: rebuild the host on the Windows machine, flip both
-> configs, watch for `opened transport: rfcomm-…` in both logs.
+> **Tested with the Mac client and Windows 11 host.** Use the same
+> fixed channel on both ends (default `20`) and keep encryption enabled.
+> A Windows client requires the host Bluetooth address. See [setup](#setup)
+> and [results from the actual applications](#live-status-2026-09-11).
 
 Measured on the reference pair (Mac M4 ↔ Win11 with Intel Wireless-AC 8265,
 Bluetooth 4.2), 256 KB each way, pattern-checked:
@@ -35,25 +32,23 @@ clipboard image that takes ~4 minutes on BLE takes ~9 s here.
 ### How it works
 
 - **Host (Windows) = server.** `RfcommTransport` (`rfcomm/win.rs`) opens a
-  Winsock `AF_BTH` / `BTHPROTO_RFCOMM` socket, binds a channel (OS-picked
-  unless `rfcomm.channel` is set), publishes an SDP record under
+  Winsock `AF_BTH` / `BTHPROTO_RFCOMM` socket, binds channel 20 by default
+  (OS-picked when `rfcomm.channel = 0`), publishes an SDP record under
   `rfcomm.service_uuid` with `WSASetService`, and accepts one client. The
   session thread sees `"recv timeout"` until someone connects — the same
   idle behaviour as an unplugged serial port. A client hanging up surfaces
   as a transport error, which the existing reopen loop handles (re-listen,
   re-publish, backoff).
-- **Client (macOS) = client.** `rfcomm/mac.rs` on IOBluetooth: SDP query
-  of the host (`rfcomm.peer_address`, or every paired device, computers
-  first) → `getServiceRecordForUUID` → RFCOMM channel → async open →
-  stream. IOBluetooth delivers every callback on the **main run loop**, so
+- **Mac client.** `rfcomm/mac.rs` uses IOBluetooth. It connects to
+  `rfcomm.peer_address` or tries paired devices on the configured channel.
+  Only channel 0 triggers SDP discovery.
+  IOBluetooth delivers every callback on the **main run loop**, so
   the transport signals worker threads through condvars and, if `open()`
   happens to run on the main thread before the app loop is up, pumps
   `CFRunLoopRunInMode` itself. (Sync open from a worker thread fails;
   async open and `writeSync` from workers are fine — probed 2026-09-11.)
-- **Client (Windows)** is an ordinary Winsock RFCOMM client: SDP lookup via
-  `WSALookupService` (`lpszContext = "(XX:XX:…)"`), `connect` with timeout.
-  Unlike BLE, nothing collides with the host's role, so a Windows client
-  works over Bluetooth. `rfcomm.peer_address` is required there.
+- **Windows client.** Winsock connects to the required `rfcomm.peer_address`
+  on the configured channel. Channel 0 requests an SDP lookup.
 - **Framing** is the serial COBS stream (`crates/wiredesk-transport/src/framing.rs`),
   so the wire is byte-identical to the cable and a lone `0x00` is a legal
   empty frame. The transport sends one every `rfcomm.keepalive_ms` (500) of
@@ -65,23 +60,28 @@ clipboard image that takes ~4 minutes on BLE takes ~9 s here.
 
 ### Setup
 
-1. Pair the two machines once (System Settings → Bluetooth on the Mac,
-   Settings → Bluetooth & devices on Win11). Pairing keys live in the OS.
-2. Win11: Settings window → Transport → **Bluetooth Classic (RFCOMM)** →
-   Save & Restart (or `transport = "rfcomm"` in `%APPDATA%\WireDesk\config.toml`).
-   Host log: `RFCOMM: listening on channel N, SDP record … published` and
-   `opened transport: rfcomm-server`.
-3. Mac: Settings → Transport → **Bluetooth Classic (RFCOMM)**. Optionally
-   fill *Host address* (`A0:B1:C2:D3:E4:F5` style — with several paired
-   computers this skips the SDP round on each). Save & Restart. Client log:
-   `RFCOMM: connected to <host name> [A0:B1:C2:D3:E4:F5], mtu 666`.
+1. Pair the computers in the OS Bluetooth settings and confirm the pairing
+   on both machines. Use only a host and client you trust.
+2. On the Windows host, open **Show Settings… → Transport** and select
+   **Bluetooth Classic (RFCOMM)**. Click **Restart** in the settings window.
+3. On the client, open **Settings → Connection → Transport** and choose
+   **Bluetooth Classic (RFCOMM)**. Enter the host's Bluetooth address
+   in **Host address** (format `A0:B1:C2:D3:E4:F5`). Windows requires it.
+   On Mac an empty field lets WireDesk try other paired devices.
+4. Save and restart the client. Check for **Connected to** and verify that
+   the connection uses RFCOMM. If macOS does not prompt for Bluetooth
+   access, see [Mac permissions](#mac-scan-empty-no-peripherals-at-all).
+
+For manual configuration, edit the [file for each program](run.md#configuration).
+Set `transport` before the first TOML section. Update an existing `[rfcomm]`
+section in place. Keep `channel = 20` on both sides for the first test.
 
 ```toml
 transport = "rfcomm"
 
 [rfcomm]
 service_uuid = "3d2df5cf-4f32-40c5-ab30-f1ccd6925b60"  # must match on both peers
-peer_address = ""          # client: host BT address, empty = any paired computer
+peer_address = ""          # Windows client: replace with the host address
 channel = 20               # fixed channel, same on both; 0 = SDP (macOS cannot read it)
 connect_timeout_secs = 15
 keepalive_ms = 500         # 0 = off
@@ -185,11 +185,12 @@ than the original brief's estimate.
 
 ## When to use
 
-| Channel       | Live measured speed | Hardware              | Setup time    |
-|---------------|--------------------|-----------------------|---------------|
-| USB-Serial    | ~11 KB/s           | already have it       | already done  |
-| Bluetooth LE  | **~4-5 KB/s**      | already have BT radio | one-time pair |
-| FT232H @ 3M   | ~300 KB/s (planned) | $20-30, must order   | wait + plug   |
+| Link | Reference speed | Equipment |
+|---|---|---|
+| CH340 at 115200 baud | ~11 KB/s | Two USB-to-TTL adapters |
+| Bluetooth LE | ~4–5 KB/s | Mac client and Windows host with BLE |
+| Bluetooth Classic | ~120 KB/s | Paired computers with RFCOMM |
+| FT232H at 3 Mbaud | ~300 KB/s | [Two FT232H boards and shielded cable](setup.md#что-купить) |
 
 **BLE measured slower than serial** (4-5 KB/s vs 11 KB/s) on the
 Mac M4 + Win11 reference setup, contrary to the brief's
@@ -226,11 +227,9 @@ keychain; WireDesk reuses them on every launch.
 3. Click the Win11 device on the Mac → confirm the PIN on both sides
    → both should show `Connected` / paired in their respective panels.
 
-Continent-АП on the Win11 host **does not block BLE** (verified live
-2026-05-06): WFP filters operate on the IP/TCP/UDP stack; BT-radio runs
-through a separate device-driver path that WFP doesn't see. As long as
-your Continent endpoint policy permits BT (most do — BT mice/keyboards
-work), the transport works.
+Use Bluetooth only where permitted. The throughput measurements below
+predate the current BLE encryption requirement. Pairing with that setting
+has yet to be verified on the reference BLE setup.
 
 ## Switching transport
 
@@ -244,12 +243,12 @@ work), the transport works.
    transport. Status-bar log shows `opened transport: bluetooth-le-central`
    when scan + connect succeeds.
 
-### Win11 (config.toml directly — UI deferred)
+### Windows host
 
-The Win nwg Settings panel doesn't yet expose the transport picker
-(see `docs/plans/20260506-bluetooth-le-transport.md` Task 12 — deferred
-follow-up `feat/bluetooth-host-ui`). For now, edit
-`%APPDATA%\WireDesk\config.toml` manually:
+Open **Show Settings… → Transport → Bluetooth LE** and click **Restart**.
+BLE requires a Mac client. For manual configuration, edit the host's
+`%APPDATA%\WireDesk\config.toml` instead. Put `transport` before the first
+section and update any existing `[bluetooth]` section in place.
 
 ```toml
 transport = "bluetooth"
@@ -260,6 +259,7 @@ peer_name = "WireDeskHost"
 mtu = 247
 connect_timeout_secs = 30
 reconnect_max_attempts = 0
+require_encryption = true
 ```
 
 Then restart `wiredesk-host.exe` from the tray menu. Host-log will show
@@ -267,11 +267,9 @@ Then restart `wiredesk-host.exe` from the tray menu. Host-log will show
 
 ### Both sides
 
-`service_uuid` and `peer_name` **must match** on Mac and Win11 — the
-Mac scans for that exact UUID and filters by that exact name. The
-defaults in `BluetoothConfig::default()` (`wiredesk-core`) are a single
-source of truth so they don't drift; only edit them if you have two
-WireDesk pairs in earshot of each other and need to disambiguate.
+The `service_uuid` must match on the Mac and Windows host. The Mac uses
+the advertised service UUID for discovery. The configured `peer_name` is
+advisory. Windows may advertise its own computer name.
 
 ## Performance expectations (measured 2026-05-07)
 
@@ -300,10 +298,11 @@ WireDesk pairs in earshot of each other and need to disambiguate.
 
 ## Troubleshooting
 
-### "BLE: no peer named 'WireDeskHost' advertising service ..."
+### BLE reports no peer advertising the service
 
-The Mac scanned for the configured `peer_name` + `service_uuid` and
-didn't find a matching peer within `connect_timeout_secs`. Check:
+The Mac did not find the configured `service_uuid` within `connect_timeout_secs`.
+Check the following settings.
+
 1. Win11 host running with `transport = "bluetooth"`? Tray menu →
    "Show Settings" — verify mode.
 2. Win11 BT radio on? Settings → Bluetooth & devices → toggle.
@@ -314,14 +313,14 @@ didn't find a matching peer within `connect_timeout_secs`. Check:
 
 ### Mac scan empty (no peripherals at all)
 
-Usually a permission issue, not Continent. macOS requires Bluetooth
-permission per app. Open **System Settings → Privacy & Security →
-Bluetooth** and ensure WireDesk.app has the toggle on. If it's not
-listed, the system permission prompt was missed at first launch — full
-Quit (Cmd+Q) the app and re-launch; the prompt will reappear.
+Open **System Settings → Privacy & Security → Bluetooth** and check
+the app's permission. On the reference Mac the bundle sometimes failed
+to trigger the prompt. If this happens, quit WireDesk and launch the
+executable from a terminal with Bluetooth access, from the repository root.
 
-`Info.plist` has `NSBluetoothAlwaysUsageDescription` set so the prompt
-shows on first launch.
+```bash
+./target/release/WireDesk.app/Contents/MacOS/wiredesk-client
+```
 
 ### "BLE write timeout" on send
 
@@ -329,12 +328,11 @@ Either the link broke between scan and write, or Mac's BT radio is
 saturated (sharing with another peer). Save & Restart on the Mac side
 forces a fresh scan + connect.
 
-### Continent endpoint policy blocks BT entirely
+### Bluetooth is unavailable
 
-If your Continent installation has a DLP policy that disables BT (some
-enterprise setups do), Plan C won't work at all — falls back to
-serial. Verify by checking if any BT device works on the Win11 host.
-If a BT mouse / keyboard pairs and works, BT-radio path is open.
+Check that both machines support the selected transport. Where permitted,
+switch both ends to [USB serial](setup.md). A working Bluetooth mouse
+alone does not establish support for RFCOMM or BLE peripheral mode.
 
 ## Architecture pointers
 
@@ -357,19 +355,23 @@ If a BT mouse / keyboard pairs and works, BT-radio path is open.
 
 ## Related docs
 
-- `docs/briefs/bluetooth-transport.md` — original brief.
-- `docs/plans/20260506-bluetooth-le-transport.md` — implementation plan.
-- `docs/briefs/ft232h-upgrade.md` — Plan A (parallel option).
-- `docs/briefs/mac-auto-reconnect.md` — orthogonal process-level
-  reconnect.
+- [Original Bluetooth brief](briefs/bluetooth-transport.md)
+- [BLE implementation plan](plans/completed/20260506-bluetooth-le-transport.md)
+- [FT232H upgrade notes](briefs/ft232h-upgrade.md)
+- [Mac reconnect brief](briefs/mac-auto-reconnect.md)
 
 
 ---
 
-## Итог замеров
-
 ## Channel speed upgrade
 
-**SHIPPED & VERIFIED LIVE 2026-05-28.** Замена CH340 → **FT232H** на обеих сторонах null-modem'а подняла стабильный baud `115200 → 3_000_000` (×26), clipboard 1MB ~90 сек → ~3 сек. Никаких изменений в коде — только `baud = 3000000` в обоих `config.toml`. Hardware: два CJMCU-FT232H breakout (genuine FTDI, VID 0x0403 PID 0x6014), null-modem `AD0(TX) ↔ AD1(RX)` cross + GND, VCC изолированы. Windows требует **FTDI CDM driver** (https://ftdichip.com/drivers/vcp-drivers/) — без него COM-port не появляется в Ports (COM & LPT); macOS VCP встроен. Полный разбор + закрытые тупики (TCP/UDP режутся WFP-фильтрами Континента; Thunderbolt без TB-header'а на B760M не работает) + lessons learned — в `docs/briefs/ft232h-upgrade.md`. Plan B (Pi Zero 2W WinUSB bridge) остаётся как резерв на будущее **видео** по тому же каналу (USB 2.0 bulk ~30-40 MB/s).
+The [FT232H reference build](briefs/ft232h-upgrade.md) transferred a 1 MB
+clipboard image in about 3 seconds, compared with about 90 seconds on CH340.
+See the [parts and wiring guide](setup.md) for the tested configuration.
 
-**Деградация платы FT232H (эпизод 2026-06-16).** Если канал «отпадывает» постоянными штормами — частая первопричина не софт, а **деградировавшая плата** (TX-тракт одной из двух CJMCU-FT232H). Диагностика по сигнатуре в `client.log`: `COBS`/`CRC`/`bad magic` = порча битов (сигнал/baud на грани, лечится понижением baud); `Broken pipe`+`No such file` = USB-отвал (питание/контакт; `No such file` для `cu.usbserial-NNN` локализует именно Mac-сторону); `host link lost` при идущих `clipboard.send DONE` = асимметрия, бьётся TX одной стороны/жила провода/GND. Решающий тест «плата vs провод/окружение» — **swap двух плат местами**: если глюк переехал на другую сторону, виновата плата (в эпизоде swap вылечил канал даже на 3 Mbaud). **Рецидив 2026-07-20** (643 `host link lost` + 2066 `dropping bad frame` за день, детерминированный `COBS ... position 11` = систематический clock-skew, не шум): swap снова вылечил, но пользователь **переткнул контакты И swap'нул платы разом** → root-cause не изолирован (плохой контакт vs деградация платы — разные диагнозы). **Урок: при рецидиве менять по ОДНОМУ** (сначала только переткнуть контакт, при повторе — только swap плат), иначе не узнать виновника. И: 3 Mbaud по DuPont-проводам без экрана/согласования — эксплуатация «на грани», нулевой запас по сигналу; надёжный ход «чтобы не всплывало» — понизить baud до 1_000_000 (всё равно ×8–9 к CH340, но запас по джиттеру огромный). Триаж лога — `/pg.wd-log` (личный slash-command).
+If the logs show repeated `COBS`, `CRC` or `bad magic` errors at 3 Mbaud,
+try `1000000` on **both** ends and retest. `Broken pipe` or a missing
+device path can indicate a USB disconnect. Change one thing at a time.
+Unplug both boards before checking joints or swapping adapters. In the
+reference setup, reseating the contacts and swapping the boards together
+restored the link, leaving the cause uncertain.

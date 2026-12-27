@@ -5,65 +5,182 @@
 [![Rust](https://img.shields.io/badge/rust-2021-orange.svg)](https://www.rust-lang.org/)
 ![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Windows-lightgrey.svg)
 
-Remote keyboard, mouse, and clipboard over serial. No network required.
+Control a nearby **Windows PC** from a **Mac or another Windows PC**.
+WireDesk carries keyboard, mouse and clipboard data over USB serial or Bluetooth.
+The computers need no IP connection to each other.
 
-Drive a locked-down Windows machine from the computer next to it over a
-USB-serial null-modem cable — keyboard, mouse, clipboard and a real shell —
-when every network path between them is blocked. Video comes separately
-through an HDMI capture card.
+**[Инструкция на русском — что купить, как соединить провода и запустить WireDesk](docs/setup.md)**
 
-**Contents:** [Problem](#problem) · [Solution](#solution) ·
-[Features](#what-wiredesk-does) · [Security model](#security-model) ·
-[Hardware](#hardware) · [Build](#build) · [Run](#run) ·
-[Protocol](#protocol) · [Architecture](#architecture) · [Status](#status)
-
-**Documentation:** [setup guide](docs/setup.md) ·
-[running & debugging](docs/run.md) · [architecture](docs/architecture.md) ·
-[`wd --exec` usage](docs/wd-exec-usage.md) ·
-[Bluetooth transport](docs/bluetooth-transport.md) ·
-[known limitations](docs/known-limitations.md)
+[Parts list](#hardware) · **[FT232H wiring](#ft232h-wiring)** · [Build](#build) · [First connection](#run) ·
+[Features](#what-wiredesk-does) · [Security](#security-model) · [Status](#status)
 
 ## Problem
 
-You have two computers side by side. One runs Windows with security software ("Continent" / APKSH) that blocks **all** network interfaces — Ethernet, Wi-Fi, virtual adapters, USB Ethernet, everything. You want to control it from your Mac.
+You work at two computers side by side. You can see the Windows desktop,
+but you want to use one keyboard, mouse and clipboard even when the machines
+cannot reach each other over a network.
 
 ## Solution
 
-WireDesk sends keyboard/mouse input and clipboard data over either a **USB-Serial null-modem** (default; ~11 KB/s on CH340 @ 115200, or **up to ~300 KB/s on FT232H @ 3 Mbaud** — verified live, only the `baud` setting changes) or **Bluetooth** — **Bluetooth Classic / RFCOMM** (`transport = "rfcomm"`, ~120 KB/s each way and ~10 ms round-trip, live-verified on the reference pair) or the older **Bluetooth LE** link (~4-5 KB/s, kept as a fallback); see [`docs/bluetooth-transport.md`](docs/bluetooth-transport.md). Video comes separately through an HDMI capture card viewed in QuickTime or VLC.
+Install the **host** on the PC you control. Install **one client** on the
+computer whose keyboard and mouse you use.
 
-```
-Host (Windows 11)                       Client (macOS or Windows)
-    |                                        |
-    |-- HDMI --> [splitter] --> capture --> QuickTime/VLC
-    |                                        |
-    |-- USB-Serial <-- null-modem --> USB-Serial
-    |                                        |
-    wiredesk-host                       wiredesk-client (GUI)
-    (console agent)                     wiredesk-term   (macOS only, terminal-only, e.g. in Ghostty)
+| Computer | Program | What it does |
+|---|---|---|
+| Windows host | `wiredesk-host.exe` | Runs in the notification area and accepts input in the signed-in session |
+| Mac client | `WireDesk.app` | Captures input, syncs the clipboard and can show the Windows desktop or a browser tab |
+| Windows client | `wiredesk-client.exe` | Captures input and syncs the clipboard |
+| Mac terminal (optional) | `wiredesk-term`, abbreviated `wd` | Opens a Windows shell or runs a single command alongside the Mac app |
+
+Use the host monitor for the first test. On a Mac, **Экран Windows** also lets
+you see snapshots over the same link. For smooth video, use an HDMI capture card.
+
+> **Use only with trusted devices and permission to control the host.**
+> The serial link has no login prompt. Access includes shell commands,
+> screen contents and clipboard data. Read the [security model](#security-model)
+> before connecting.
+
+## Hardware
+
+The tested serial setup uses two FT232H boards and three wires plus a shield.
+These are the AliExpress options used for the order. Check the selected variant
+if the store opens a different one.
+
+| Qty | Part | Selection |
+|---|---|---|
+| 2 | [SIMPLE ROBOT FT232H](https://aliexpress.ru/item/32817551273.html?sku_id=64694661545) | USB-A plug, UART mode, `AD0` / `AD1` / `GND` pins. Use a USB-C adapter with data support where needed. |
+| 1 length | [Shielded UL2547 cable](https://aliexpress.ru/item/4000927083807.html?sku_id=10000011259425196) | Black, `3Cores`, `24AWG x 2meter`. Cut to the shortest practical length. |
+
+### FT232H wiring
+
+**Unplug both boards from USB before wiring.** Solder the wires to the boards
+or fit headers. Insulate exposed joints. Use compatible 3.3 V UART logic.
+
+```text
+Host FT232H             Client FT232H
+AD0 (TX) ─────────────► AD1 (RX)
+AD1 (RX) ◄───────────── AD0 (TX)
+GND      ────────────── GND
+GND      ─── shield ─── × insulate
+5V, 3V3  ×              × 5V, 3V3
 ```
 
-The client GUI runs on **macOS and Windows** from the same codebase — input
-capture, clipboard sync, per-monitor fullscreen and the status-area icon are
-implemented against each platform's own API behind one interface. A Windows
-client drives a Windows host over the same serial link; `wd` / `wd --exec`
-remain macOS-only (see [Known limitations](docs/known-limitations.md)).
+Each board takes power from its own USB port. **Never connect the power pins.**
+Connect the shield at one end only and use a separate wire for ground.
+Start at **115200 baud** on both ends. Once connected, [test higher speeds](#run).
+
+### CH340 alternative
+
+For two CH340 USB-to-TTL adapters, follow the same TX → RX, RX ← TX and
+GND ↔ GND wiring. Check the pinout of each adapter. Wire colours vary.
+A plain USB-to-USB cable or RS-232 adapter will not work with this wiring.
+
+### Ports and display options
+
+- **Drivers and ports.** Compare the port list before and after plugging in each board.
+  In Windows, open Device Manager → Ports (COM & LPT). If needed, install
+  [FTDI VCP](https://ftdichip.com/drivers/vcp-drivers/) or [WCH CH341SER](https://www.wch-ic.com/downloads/CH341SER_EXE.html).
+  On a Mac, run `ls /dev/cu.*` and use the new device.
+- **Optional video.** Connect the host HDMI output to a capture card and its
+  USB output to the client. View it in QuickTime Player or VLC. An HDMI
+  splitter lets a single output feed both a monitor and the capture card.
+- **Wireless option.** [Bluetooth Classic (RFCOMM)](docs/bluetooth-transport.md#setup)
+  works on both clients. Bluetooth LE is a slower fallback for Mac clients.
+
+## Build
+
+Build the same revision on both computers. Install [Git](https://git-scm.com/downloads)
+and [stable Rust](https://rust-lang.org/learn/get-started/). Windows needs
+the Visual Studio C++ build tools and Windows SDK. On a Mac, install the
+Xcode Command Line Tools (`xcode-select --install`).
+
+```sh
+git clone https://github.com/kar43lov/wiredesk.git
+cd wiredesk
+git rev-parse --short HEAD
+```
+
+Run the command for each computer from the repository root. Start the
+programs in the order shown under [Run](#run).
+
+| Role | Build | Start |
+|---|---|---|
+| Windows host | `cargo build --release -p wiredesk-host` | `.\target\release\wiredesk-host.exe` |
+| Mac client | `./scripts/build-mac-app.sh` | `open target/release/WireDesk.app` |
+| Windows client | `cargo build --release -p wiredesk-client` | `.\target\release\wiredesk-client.exe` |
+| Optional Mac terminal | `cargo build --release -p wiredesk-term` | `./target/release/wiredesk-term` |
+
+**Prebuilt binaries.** Check [Releases](https://github.com/kar43lov/wiredesk/releases)
+for published builds. The [release workflow](.github/workflows/release.yml)
+creates drafts for tagged versions with the Mac app, Mac terminal and
+Windows host. Build the Windows client from source.
+
+## Run
+
+By default, the clipboard syncs text and images in both directions and
+receives files from the host, even with input capture off. To restrict
+sharing, configure the client while the host is closed.
+
+1. **On the host**, launch `wiredesk-host.exe`. Right-click its tray icon
+   near the clock (check hidden icons) → **Show Settings…**. Select
+   **USB-Serial**, the host port (e.g. `COM7`), **Baud** `115200` and the
+   primary Windows display resolution. Click **Restart** if you changed anything.
+2. **On the client**, start WireDesk. On Mac, grant [Accessibility](#configuration)
+   when prompted. Open **Settings → Connection**, select **USB-Serial**,
+   the client's own port (e.g. `/dev/cu.usbserial-140` or `COM4`) and the
+   same baud rate. Set **Display → Host screen** to the host resolution.
+   Save and restart the client if you made changes.
+3. **Test input.** Wait for **Connected to** and the host name. Open Notepad
+   on Windows, click **Capture Input** on the client and type a few letters.
+   Press **Cmd+Esc** on Mac or **Ctrl+Esc** on Windows to release input.
+   Copy a short line on one machine and paste it on the other.
+4. **Optional speed increase.** On FT232H, try `1000000` and then `3000000`
+   on both ends. Restart both programs and repeat the test at each speed.
+   The [reference pair](docs/briefs/ft232h-upgrade.md) reached about 300 KB/s
+   at 3 Mbaud. If the link drops, return to the last reliable speed.
+
+**Stuck on Connecting?** Check both local port names, matching baud rates
+and whether another app holds a port. Unplug both adapters before checking
+the crossed data wires and common ground. **Connected but no picture?**
+Capture Input only forwards input. Use the host monitor, HDMI capture or
+[Mac desktop view](#windows-desktop-view-opt-in-macos-client).
+
+### Configuration
+
+Explicit launch flags override saved settings. Defaults are `COM3` on Windows,
+`/dev/cu.usbserial-120` on Mac, `115200` baud and `2560×1440`. Logs sit next
+to the settings file.
+
+| Program | Configuration | Logs |
+|---|---|---|
+| Windows host | `%APPDATA%\WireDesk\config.toml` | `host.log.*` |
+| Windows client | `%APPDATA%\WireDesk\client.toml` | `client.log.*` |
+| Mac client | `~/Library/Application Support/WireDesk/config.toml` | `client.log.*` |
+
+**Mac permission.** Open System Settings → Privacy & Security → Accessibility.
+Add and enable the copy of `WireDesk.app` you launch. If running the bare
+binary, select `wiredesk-client` instead. The app checks every two seconds.
+A new ad-hoc signature after a rebuild can require granting access again.
+See [signing and launch options](docs/run.md).
+
+**Windows startup.** For elevated logon, install the host in an
+administrator-protected directory such as `C:\Program Files\WireDesk`
+before enabling **Run on startup (as admin)**. Never point an elevated
+task at a user-writable build directory. See [setup and updates](docs/run.md#системный-автозапуск-хоста).
 
 ## What WireDesk does
 
 ### Remote browser (macOS client)
 
-The Mac GUI automatically exposes the Windows browser's Chrome DevTools Protocol at
-`127.0.0.1:19222` and a manual viewer at `http://wiredesk.localhost/` after the
-one-time helper installation in `docs/browser.md` (otherwise port `19223`). Settings
-provides Open browser and Copy link buttons; the access link persists across restarts.
-The service reconnects with the GUI and sends no browser traffic while unused.
-It uses its own
-reliable binary stream channel, alongside both interactive `wd` and
-`wd --exec`; neither shell slot is reserved. Requires a protocol v4 host,
-the running Mac GUI, and a separately configured Windows Chrome profile.
-The standalone `wd-browser` is optional and cannot share the GUI service's ports.
-Both local services require an owner-only token. See [browser setup and
-verification](docs/browser.md).
+In **Settings → Браузер через Windows**, choose **Открыть браузер**
+to open the local viewer. **Скопировать ссылку** copies the access link.
+Keep it private because it contains the access key.
+
+The Mac app serves the viewer on port `19223` and the Chrome DevTools
+Protocol relay on `127.0.0.1:19222`. The optional helper enables
+`http://wiredesk.localhost/` without a port number. Browser access requires
+host generation 4 or later and a separate Chrome profile on Windows.
+Both shell slots remain free. See [browser setup](docs/browser.md).
 
 ### Windows desktop view (opt-in, macOS client)
 
@@ -72,193 +189,72 @@ Windows desktop in either the Mac application or the browser panel. JPEG
 frames are requested about once a second while enabled; input uses the
 existing link. Both shell slots remain available. The panel requires the
 same private key for frames and input, and the host opens no additional
-network listener. See `docs/browser.md` for controls and limitations.
+network listener. Press `Ctrl+Cmd+Enter` to enter or exit [desktop view](docs/browser.md#весь-экран-windows).
 
 ### Input
 
 - **Keyboard and mouse** from the client to the host, including X1/X2 side buttons (Back/Forward). Input is injected on Windows via `SendInput` using **scancodes**, so any keyboard layout works — Cyrillic included.
 - **OS-level capture**, not just window-level: a CGEventTap on macOS, a `WH_KEYBOARD_LL` hook on Windows. System shortcuts are intercepted before the local OS sees them, so `Cmd+Space` reaches the host as `Win+Space` and `Cmd+C`/`Cmd+V` as `Ctrl+C`/`Ctrl+V`.
 - **Toggle capture** with `Cmd+Esc` (`Ctrl+Esc` on a Windows client); input returns to the local machine when released. Capture pauses by itself when the window loses focus, so other apps keep their shortcuts.
-- **Fullscreen** with `Cmd+Enter` (`Ctrl+Enter` on Windows) for the "third monitor" workflow: drag WireDesk onto the display fed by the HDMI capture card and it covers exactly that screen. Entering fullscreen engages capture, leaving it releases — one shortcut, not two. On macOS this is a *borderless* fullscreen rather than the system one, so there is no zoom animation and no separate Mission Control tile; the focused window covers the menu bar and Dock without hiding them on other displays. ([Why](docs/known-limitations.md))
+- **Fullscreen input** with `Cmd+Enter` (`Ctrl+Enter` on Windows) captures input on the selected display. Exiting releases it. Use [desktop view](#windows-desktop-view-opt-in-macos-client) on Mac if you also want to see Windows in the same window.
 - **Karabiner-Elements compensation** for people who remap `left_command ↔ left_option` so one physical keyboard suits both operating systems. A Settings checkbox re-swaps the modifiers on the way out, so `Cmd+V` still arrives as `Ctrl+V`.
 
 ### Clipboard
 
 - **Clipboard sync** transfers up to 256 KiB of UTF-8 text, 20 MiB of encoded PNG data or one file up to 20 MiB in either direction. On a live link both ends check for changes about every 40 ms. The client confirms an isolated text copy after 80 ms and waits for 200 ms of quiet during rapid selection changes. Transfer time depends on the link.
-- **Sending files is opt-in** (`Send files` checkbox, off by default), so a stray `Cmd+C` on a file never leaves the machine. Receiving files, text and images sync automatically; six independent checkboxes cover send/receive × text/image plus the two file directions.
+- **File sharing is directional.** The client receives files from the host by default. To send a file the other way, enable **Send files to host** and check **Receive files** on the host. The client has separate send and receive switches for text, images and files.
 - **Cancel** on any transfer in flight — abort a large image without dropping the session.
 - **Dictation on Mac.** A synthetic `Cmd+V` wakes the clipboard reader immediately. The client waits up to 4 seconds for a pending text send and gives the host another 400 ms to apply it.
 
 ### The link, and living with it
 
-- **Self-healing.** Ten consecutive corrupt frames count as a storm — the usual cause is an FT232H whose clock drifts and corrupts both directions — and each side reopens its serial port independently. The client then reconnects with a 1 s → 30 s backoff, showing `Reconnecting…` while it does.
+- **Automatic reconnect.** After ten consecutive corrupt frames, each side can reopen its serial port independently. The client shows `Reconnecting…` while it retries.
 - **Serial-port dropdown with auto-detect** on the host: ports are listed with a chip hint (`COM7 — FT232H`, `COM5 — CH340`), and `Detect` recognises WCH CH340 (VID `0x1A86`) and FTDI FT232H/R/2232/4232 (VID `0x0403`).
-- **Save & Restart** on both sides — the Settings button respawns the binary with the new config; the Windows tray has a `Restart` entry too.
-- **A shell over the same wire.** `wd` opens a real PTY on the host — vim, htop, `ssh` without `-tt`, PSReadLine history and Tab completion all behave. `wd --exec` runs one command and returns its exit code, which is what makes the link scriptable.
+- **Changing ports or speed** requires a restart. Use **Restart** in the host settings and the save-and-restart button in the client.
+- **Terminal on Mac.** [Set up `wd`](#client-macos--terminal-wd) for an interactive shell or a single command.
 
-> **Ctrl+Alt+Del cannot be sent.** Windows reserves it for the kernel's secure-attention handler, out of reach of `SendInput` without a SYSTEM-level service. The button exists in the UI but does not reach the secure screen. `Win+L` locks, `Ctrl+Shift+Esc` opens Task Manager.
-
-> **macOS needs Accessibility permission** (System Settings → Privacy & Security → Accessibility → add the `wiredesk-client` binary), otherwise OS-level capture is silently disabled — the app shows an instruction screen on first launch. A Windows client needs no permission at all.
+> **Ctrl+Alt+Del cannot be sent.** The button in WireDesk cannot open the secure Windows screen. Use the host keyboard for that action.
 
 ## What WireDesk does NOT do
 
-- Video streaming — use HDMI capture card + QuickTime/VLC
-- Bulk file transfer or multi-file selection (single files up to 20 MB sync through the clipboard; for multi-GB transfers a USB flash drive is still faster — serial channel is ~11 KB/s on CH340 / ~300 KB/s on FT232H). Multi-file selection and directories are out of scope for Phase 1.
+- Smooth video streaming. Use HDMI capture for motion. Desktop view requests individual frames.
+- Bulk or multi-file transfers. Clipboard file sync handles one file up to 20 MiB at a time.
 - Audio
 
 ## Security model
 
 Reporting process and supported versions: [`SECURITY.md`](SECURITY.md).
 
-**The link is neither authenticated nor encrypted.** The handshake is a plain `Hello`/`HelloAck` exchange carrying a name and a protocol version — there is no pairing code, no shared secret, no challenge. Whoever can talk to the other end of the channel can inject keyboard and mouse input into the Windows session, open a shell on it, and read or write files through the clipboard. That is the whole point of the tool, so treat access to the channel as equivalent to sitting down at the machine.
+**WireDesk has no application-level authentication or encryption.** The
+`Hello` / `HelloAck` handshake exchanges names and protocol versions.
+A connected peer can inject input, read the primary desktop, open a shell
+with the host process's privileges and exchange files.
 
-What that means per transport:
+- **Serial.** Restrict physical access to the adapters and cable.
+- **Bluetooth LE.** Since September 2026 both GATT characteristics require encryption by default. The Mac finds the service by UUID. The name is advisory.
+- **Bluetooth Classic / RFCOMM.** The host requests authenticated, encrypted connections by default. Pair only trusted devices and check the host address.
+- Keep `require_encryption = true` in the relevant `[bluetooth]` or `[rfcomm]` section. Setting it to `false` removes this protection.
 
-- **Serial (default).** Trust rests on physical access to the cable. Someone who can reach the null-modem wiring could already reach the keyboard, so this is an acceptable trade — but it does mean an unattended machine with the cable exposed is an unattended machine, full stop.
-- **Bluetooth LE (opt-in).** Radio range replaces cable reach, so the missing application-level authentication has to be made up at the link layer: the GATT characteristics are published as `EncryptionRequired`, which makes Windows insist the peers pair before any data flows. Until 2026-09 they were `Plain`, and the RX characteristic — the inbound direction, the one carrying input events and shell input — had no protection level at all, so anything in range that knew the service UUID (a constant in this repository) could drive the host. Set `bluetooth.require_encryption = false` in `config.toml` to get the old behaviour back where pairing is impractical; the host logs a warning when you do. Peer matching is still by service UUID alone (`peer_name` is advisory), so it is the encryption, not the name, that identifies who you are talking to.
-- **Bluetooth Classic / RFCOMM (opt-in).** Same idea, one layer down: the host’s listening socket sets `SO_BTH_AUTHENTICATE` and `SO_BTH_ENCRYPT`, so Windows accepts only a paired peer over an encrypted ACL link — verified live 2026-09-11. `rfcomm.require_encryption = false` lifts that (logged as a warning). Pairing is what identifies the peer: the service UUID is a constant in this repository, and the channel number is configuration.
-
-Files arriving over the clipboard are written into a cache directory (`~/Library/Caches/WireDesk/`, `%TEMP%\WireDesk\`) with the basename sanitized against path traversal and NTFS device names, so a hostile peer cannot choose where they land — but it can still place arbitrary bytes there, and the receiving side then points the OS clipboard at them.
+Received files are stored in the WireDesk cache and placed on the clipboard. The receiver sanitizes file names but does not inspect the contents. Treat incoming files as you would any other download.
 
 The Mac IPC socket (`wd-exec.sock`) is chmod 0600, and its directory is narrowed to 0700 before the socket is bound — so the brief moment when the socket still carries umask-derived permissions is not reachable by another local user.
 
-## Hardware
-
-| Component | Price | Purpose |
-|-----------|-------|---------|
-| USB HDMI capture card | $10-15 | Video (outside WireDesk) |
-| HDMI splitter 1-to-2 | $5-10 | Monitor + capture |
-| 2x USB-to-Serial (CH340/FTDI) | $3-5 each | Serial data channel |
-| Null-modem wiring (TX-RX, GND-GND) | $0-3 | Connect serial adapters |
-
-Total: ~$20-30.
-
-### Wiring (CH340 USB-to-TTL)
-
-Standard CH340 cables expose four wires. Connect them as a null-modem (TX/RX crossed, GND straight, VCC NOT connected):
-
-```
-Cable A              Cable B
-🟢 green (TX) ────►  ⚪ white (RX)
-⚪ white (RX) ◄────  🟢 green (TX)
-🔵 blue  (GND) ────  🔵 blue  (GND)
-🔴 red   (VCC) ╳ ╳   🔴 red   (VCC)   — leave isolated
-```
-
-Full step-by-step (wiring + first-time install + first run + troubleshooting): **[docs/setup.md](docs/setup.md)**.
-
-## Build
-
-Requires Rust toolchain.
-
-```bash
-cargo build --workspace
-cargo test --workspace
-```
-
-**Prebuilt binaries.** Every `v*` tag produces a draft [GitHub Release](https://github.com/kar43lov/wiredesk/releases) with `WireDesk.app` (macOS, Apple Silicon), the `wd` terminal binary and `wiredesk-host.exe` (Windows x64), built by `.github/workflows/release.yml`. They are not signed or notarized: on macOS use right-click → Open on first launch (or `xattr -d com.apple.quarantine WireDesk.app`), on Windows accept the SmartScreen prompt.
-
-On Windows, build the client with `.\scripts\build-win-client.ps1` — it is
-the same `cargo build --release -p wiredesk-client`, but building *on*
-Windows is what embeds the app icon into the `.exe` (build.rs needs rc.exe
-or windres, which a cross-build from the Mac does not have).
-
-Cross-checking the Windows build from macOS needs the target and, for a real
-link rather than a type check, mingw-w64:
-
-```bash
-rustup target add x86_64-pc-windows-gnu
-brew install mingw-w64                       # only needed for `build`
-cargo clippy -p wiredesk-client --target x86_64-pc-windows-gnu --all-targets -- -D warnings
-cargo build  -p wiredesk-client --target x86_64-pc-windows-gnu
-```
-
-## Run
-
-> First time? Read **[docs/setup.md](docs/setup.md)** — covers wiring, port discovery, Rust install on Windows (incl. how to do it under "Continent" lockdown), and handshake troubleshooting.
-
-The defaults suit a bare CH340 cable (`COM3`, `/dev/cu.usbserial-120`, 115200 baud, 2560×1440). Override them with flags or saved settings. The Mac CLI can also [detect the serial adapter by USB VID](#wd-portbaud-auto-resolve).
-
-### Configuration
-
-Settings are stored in the OS configuration directory.
-
-| Platform | Path |
-|----------|------|
-| Windows host | `%APPDATA%\WireDesk\config.toml` |
-| Windows client | `%APPDATA%\WireDesk\client.toml` |
-| macOS client | `~/Library/Application Support/WireDesk/config.toml` |
-
-Command-line flags override saved settings, which override built-in defaults.
-
-### Host (Windows) — tray agent
-
-Release builds run as a background tray agent — no console window; a monitor-glyph icon sits in the system tray, tinted by link state (grey / yellow / green).
-
-```bash
-# Release build runs hidden as a tray app
-.\target\release\wiredesk-host.exe
-
-# Right-click the tray icon for: Show Settings… / Open Logs / Quit
-# Settings window persists changes to %APPDATA%\WireDesk\config.toml
-# "Run on startup" prefers an elevated logon task; HKCU Run is a fallback
-```
-
-Logs roll daily into `%APPDATA%\WireDesk\host.log.YYYY-MM-DD`. Panics and `log::*` macros across the host crate are captured into the same file via `tracing-log`.
-
-CLI overrides still work for one-off runs:
-
-```bash
-wiredesk-host --port COM4 --width 1920 --height 1080
-```
-
-### Client (macOS) — `WireDesk.app` bundle
-
-Build the `.app` bundle once:
-
-```bash
-./scripts/build-mac-app.sh
-# → target/release/WireDesk.app
-```
-
-Double-click `WireDesk.app` to launch (first time: right-click → Open to bypass Gatekeeper). Grant Accessibility when the app asks — the permission screen disappears on its own once the grant lands, no relaunch. macOS ties that grant to the code signature, and the default ad-hoc signature changes on every rebuild; if you rebuild often, run `./scripts/make-dev-signing-cert.sh` once to create a local "WireDesk Dev" signing identity that `build-mac-app.sh` then uses automatically, so the grant survives rebuilds. The Settings panel in chrome-mode (visible when not in capture/fullscreen) shows port/baud/width/height/client name with a Save button — changes write `~/Library/Application Support/WireDesk/config.toml` and require a restart to apply. The window's position and size are remembered in the same file and restored on the next launch (a window whose saved display has since been unplugged is pulled back onto the primary one).
-
-Or run the binary directly for development:
-
-```bash
-wiredesk-client
-# or with overrides
-wiredesk-client --port /dev/cu.usbserial-XXX
-```
-
-Logs roll daily into `~/Library/Application Support/WireDesk/client.log.YYYY-MM-DD` and also stream to stderr. Both `WireDesk.app` and the bare binary write to the same file, so post-mortem after a hang or disconnect is now possible without re-running with `RUST_LOG=debug`. The `RUST_LOG` env-filter still works for raising verbosity (defaults to `info`).
+## Client reference
 
 ### Client (Windows) — `wiredesk-client.exe`
 
-The same GUI, built for Windows. Use it to drive one Windows machine from
-another over the serial link.
-
-```powershell
-.\scripts\build-win-client.ps1
-.\target\release\wiredesk-client.exe
-```
-
-Differences from the Mac client, all of them consequences of the platform:
+The Windows and Mac clients share the same interface with these platform differences.
 
 | | macOS | Windows |
 |---|---|---|
 | Keyboard hijack | CGEventTap (needs Accessibility permission) | `WH_KEYBOARD_LL` hook (no permission needed) |
 | Release capture | `Cmd+Esc` | `Ctrl+Esc` |
 | Toggle fullscreen | `Cmd+Enter` | `Ctrl+Enter` |
-| Экран Windows на весь выбранный дисплей / выход | `Ctrl+Cmd+Enter` | пока недоступно |
+| Toggle Windows desktop view | `Ctrl+Cmd+Enter` | unavailable |
 | Status area | menu bar item, progress shown as text | tray icon, progress shown in the tooltip |
 | Files on the clipboard | `NSPasteboard` file URL | `CF_HDROP` |
 | Transport | serial, BLE or RFCOMM | serial or RFCOMM (no BLE) |
 | `wd` / `wd --exec` | yes | not yet |
-
-Choose your adapter in **Settings → Port** and click **Save & Restart**.
-The default is `COM3`. The client writes `client.toml` and `client.log.*`
-under `%APPDATA%\WireDesk\`. The host keeps `config.toml` and `host.log.*`.
 
 On upgrade, if `client.toml` is missing, the client reads an older
 `config.toml` that contains client settings such as `client_name` or
@@ -275,71 +271,42 @@ local password.
 
 ### Client (macOS) — terminal (`wd`)
 
-A shell on the host, inside your own terminal (Ghostty / iTerm / Terminal.app),
-with history, scrollback and copy-paste:
+From the repository root on Mac, after building `wiredesk-term`, define
+`wd` for this shell. The path is valid even after changing directories.
 
 ```bash
-wiredesk-term
-
-# Optional: pick a specific shell
-wiredesk-term --shell powershell
-wiredesk-term --shell cmd
+export PATH="$PWD/target/release:$PATH"
+alias wd=wiredesk-term
+wd --exec 'Write-Output "WireDesk OK"'
+wd
 ```
+
+Press `Ctrl+]` on an English keyboard layout to return to the local shell.
+Use `wd --shell powershell` or `wd --shell cmd` to choose a shell.
 
 #### `wd` port/baud auto-resolve
 
-Run with no flags and `wd` picks port and baud in this order: explicit `--port`/`--baud` on the command line → a single unambiguous WCH/FTDI USB-serial adapter detected on the system right now → `port`/`baud` from `config.toml` (the same file the GUI's Settings panel writes) → hardcoded fallback. Auto-detection survives moving the cable to a different physical USB port — macOS reassigns `/dev/cu.usbserial-NNN` by port location, so a config-only lookup would go stale the moment you replug. When resolution didn't come purely from the CLI, `wd` prints where each value came from:
+For direct serial access, an explicit `--port` wins. Otherwise `wd` tries a single detected WCH/FTDI adapter, the GUI configuration and finally the default port. Baud is independent of port detection. It comes from `--baud`, the configuration or the `115200` default. The banner reports the source of each value.
 
-```
-wiredesk-term: port via auto-detected adapter, baud via config.toml
-wiredesk-term: connecting to /dev/cu.usbserial-140 @ 3000000 baud (Ctrl+] to quit)
-```
+Keep the Mac app connected for simultaneous use. The banner shows
+`interactive via GUI IPC` when the app shares its connection. With the
+app closed, `interactive via direct serial` means the terminal owns the port.
 
-On launch you'll see a banner with the host name and screen size plus a hotkey cheatsheet:
-
-```
-wiredesk-term: connected to 'wiredesk-host' (2560×1440). Press Ctrl+] to quit.
-
-  Hotkeys (handled locally):
-    Ctrl+]   exit wiredesk-term and restore your terminal
-
-  Forwarded to host shell:
-    Ctrl+C   interrupt the running command on host
-    Ctrl+D   send EOF to host stdin (closes the shell)
-    others   pass through to host as typed
-```
-
-The CLI runs as a **pass-through raw bridge** — the host shell now lives in a real PTY (ConPTY) so PSReadLine, vim, htop, less, ssh-without-`-tt`, `git commit`-editor and similar interactive tools all just work. A 2-second heartbeat keeps idle sessions alive; resizing the local terminal window reflows `htop` / `vim` on the host within ~500 ms.
-
-**Runs alongside the GUI (macOS).** You no longer have to quit `WireDesk.app` to use `wd`. When the GUI is running it holds the serial port; `wd` connects to the GUI's Unix-socket relay and streams the PTY session through it — so you can poke the Host by hand while the GUI keeps an active capture/clipboard session going. The startup banner prints the source ("interactive via GUI IPC" vs "interactive via direct serial"). Ctrl+] exits cleanly either way. If the GUI is closed, `wd` opens the serial port directly, exactly as before.
-
-**Interactive `wd` and `wd --exec` run at the same time** (since 2026-09-12). The Host keeps two shell slots — a pipe-mode one for `wd --exec` and a PTY one for the console — so an agent can keep running commands while you work in the terminal. Which protocol is in use is the Host's call: it announces its generation in `HelloAck`, and the client only uses the second slot when the Host has one. Against a Host built before this, the old rule still applies — whichever started first keeps the single slot and the other fails fast with "shell busy". The same refusal remains in every build for a *second* interactive `wd`: there is only ever one PTY slot. Exit codes differ by direction: a refused `wd --exec` exits 125 (transport class); a refused interactive `wd` exits 1 (the "shell busy" text still prints on stderr).
-
-Both sides share one wire, so a `wd --exec` dumping hundreds of KB yields to the console while it streams (a quarter of its per-tick budget) — enough on the 3 Mbaud serial link, noticeable on Bluetooth.
-
-For a shorter command alias, drop this in `~/.zshrc` / `~/.bashrc`:
-
-```bash
-alias wd='wiredesk-term'
-```
-
-**SSH to remote Linux through `wd`:** plain `ssh dev` works directly — the host shell is a real PTY, so the remote bash gets allocated its own PTY automatically. `.bashrc` loads, prompt and aliases work, `vim`/`htop` over ssh render correctly. The `ssh -tt` workaround is only relevant for `wd --exec --ssh ALIAS …` (the non-interactive path is intentionally pipe-based for sentinel detection — see below).
+Through the app, a host of generation 2 or later supports one ConPTY shell
+and one non-interactive command at the same time. A second interactive
+shell gets `shell busy`. A generation-1 host has a single shared slot.
+Use `Ctrl+]` to exit the interactive shell. `Ctrl+C` and `Ctrl+D` go to the
+host. Resizing the terminal also updates the remote console.
 
 ### Run a single command (`--exec` mode)
 
-For scripts and AI-agents that just need "execute one command, give me stdout, give me the exit code", use `--exec`:
+Use `--exec` to run one command and return its output and exit code.
 
 ```bash
-# On host PowerShell:
-wd --exec "Get-ChildItem"
-wd --exec "exit 7"     # exits with 7
-
-# Through SSH to a remote box:
-wd --exec --ssh prod-box "docker ps"
-wd --exec --ssh prod-box "tail -100 /var/log/syslog"
-
-# Compress stdout for large text output (5-10x speedup):
-wd --exec --compress --ssh prod-box "docker logs --tail 5000 app.main 2>&1"
+wd --exec 'Get-ChildItem'
+wd --exec 'exit 7'       # returns 7
+wd --exec --ssh dev 'pwd'
+wd --exec --compress --ssh dev 'ls -l /usr/bin'
 ```
 
 This skips raw mode and the interactive bridge entirely. The CLI sends the command wrapped in a UUID-tagged sentinel and reads the host's output until that sentinel line is seen, strips the prompt / banner / echoed command, and exits with the same code the command produced.
@@ -350,59 +317,38 @@ This skips raw mode and the interactive bridge entirely. The CLI sends the comma
 
 An explicit PowerShell `exit` keeps the preceding output and the process status, including with `--compress`. Update both the client and the host to get the complete output of a fast-exiting process. If a descendant keeps an output pipe open, `--timeout` still limits the wait.
 
-The PowerShell wrapper normalises exit codes, which is what makes `--exec` scriptable:
+PowerShell errors return a nonzero status. If the command changes files or
+data, check the status before starting the next step. For encoding and
+scripting details see [Host environment quirks](docs/wd-exec-usage.md#host-environment-quirks).
 
-- `$LASTEXITCODE=0` and `$ErrorActionPreference='Stop'` are set before the command runs, so a
-  cmdlet that succeeds reports 0 and a non-terminating error becomes a terminating one.
-- The command is wrapped in `try { … } catch { $LASTEXITCODE=1 }`, so a thrown error is 1
-  rather than a silent success.
-- A native `.exe` keeps its own exit code untouched.
-
-Without this, `Get-ChildItem C:\nope` would exit 0 with an error on stderr — the classic way a
-script "succeeds" at doing nothing.
-
-**For agent / automation authors:** writing helpers on top of `wd --exec` (binary push, `.ps1` generation, multi-call orchestration)? Read [Host environment quirks](docs/wd-exec-usage.md#host-environment-quirks) — three Win-host gotchas (`AppendAllBytes` missing in .NET 4.x, ru-RU PS parser without UTF-8 BOM, bash `$()` subshell killing serial channel) that look like `wd` bugs but aren't. Each costs hours if you don't know.
-
-For sub-second persistent SSH (so consecutive `--ssh prod-box` calls don't re-handshake every time), set up OpenSSH ControlMaster on the host's `~/.ssh/config`:
-
-```
-Host prod-box
-    HostName 10.x.x.x
-    User <user>
-    ControlMaster auto
-    ControlPath C:/Users/User/.ssh/cm-%r@%h:%p
-    ControlPersist 10m
-```
-
-The first `wd --exec --ssh prod-box ...` call creates the multiplexed connection; the next ten minutes of calls re-use it. No daemon required on the WireDesk side.
-
-The same relay carries `wd --exec`, so a scripted call and a live GUI session never fight over the serial port — see [Client (macOS) — terminal](#client-macos--terminal-wd) above.
+SSH runs on the Windows host. It must be able to reach the remote machine
+and resolve the alias. See [command examples and limitations](docs/wd-exec-usage.md).
 
 ## Protocol
 
-Custom binary protocol over COBS-framed serial:
-
-- Packet: `[magic "WD"][type][flags][seq][len][payload][crc16]`
-- 21 message types: handshake, 5 input types, 4 clipboard types, heartbeat/error/disconnect, 7 shell types (incl. ShellOpenPty + PtyResize)
-- Input events: fire-and-forget (low latency)
-- Clipboard: chunked, fire-and-forget (CRC at packet level handles drops; next poll cycle resends)
-- Heartbeat: every 2 sec, timeout after 6 sec
-
-Default baud rate 115200 (~11 KB/s on CH340) — rock-solid for mouse+keyboard (~1 KB/s) plus shell I/O. On **FTDI FT232H** breakouts (genuine FTDI, VID 0x0403) baud `3_000_000` (~300 KB/s) runs stable on a soldered null-modem — verified live 2026-05-28 — taking the 1 MB clipboard image from ~90 sec down to ~3 sec. No code changes — just `baud = 3000000` in both `config.toml`. Win11 needs the **FTDI CDM driver** (ftdichip.com → VCP) so the device appears as `USB Serial Port (COMx)` in Ports (COM & LPT); macOS VCP is built in. CH340 cables with Dupont wiring are stuck at 115200 — higher rates (460800, 921600) showed single-bit corruption from the CH340's PLL jitter.
+Serial packets use COBS framing and CRC-16. The client sends `Hello` version 1.
+The host advertises its capabilities in `HelloAck.version`. Generation 2
+adds parallel shell slots, 3 adds receive progress, 4 adds the browser
+channel and 5 adds desktop requests. Update the Mac app and CLI first,
+then the host. See [protocol details](docs/architecture.md#protocol-wiredesk-protocol)
+and the [message definitions](crates/wiredesk-protocol/src/message.rs).
 
 ## Architecture
 
+The [architecture guide](docs/architecture.md) covers the host, both clients,
+the shared protocol and transports, clipboard sync and shell sessions.
+
+For development on Mac, run `cargo build --workspace` and `cargo test --workspace`.
+To check the Windows client from Mac, install the target and linker.
+
+```bash
+rustup target add x86_64-pc-windows-gnu
+brew install mingw-w64
+cargo clippy -p wiredesk-client --target x86_64-pc-windows-gnu --all-targets -- -D warnings
+cargo build -p wiredesk-client --target x86_64-pc-windows-gnu
 ```
-crates/
-  wiredesk-core        — error types, shared types, CF_HDROP file clipboard (shared by host and Windows client)
-  wiredesk-protocol    — packet format, messages, COBS, CRC-16
-  wiredesk-transport   — Transport trait, SerialTransport, BluetoothLeTransport, RfcommTransport (+ shared COBS stream framing), MockTransport, detect (USB VID classification, shared by host's Detect button and `wd`'s auto-resolve)
-  wiredesk-exec-core   — shared sentinel-runner + ExecTransport trait for `wd --exec` (used by term and client)
-apps/
-  wiredesk-host        — Windows agent (Session + InputInjector + shell subprocess)
-  wiredesk-client      — GUI for macOS and Windows (egui — input capture, keymap, clipboard); platform code sits behind one facade per concern (keyboard_tap, status_bar, monitor, clipboard_files, mac_window). macOS additionally hosts the IPC relay for parallel `wd`/`wd --exec` over wd-exec.sock (exec handler + interactive streaming relay + shell-channel owner lock)
-  wiredesk-term        — macOS CLI (raw-mode terminal bridge — runs inside Ghostty/iTerm)
-```
+
+A native Windows build (`.\scripts\build-win-client.ps1`) embeds the application icon.
 
 ## Status
 
